@@ -2909,6 +2909,24 @@ mod binary_snapshot_tests {
     }
 
     #[test]
+    fn pending_wrap_cursors_survive_a_snapshot() {
+        let mut source = Parser::new(2, 4, 0);
+        source.process(b"abcd\x1b7");
+
+        let mut restored = Parser::new(2, 4, 0);
+        restored
+            .screen_mut()
+            .restore_from_binary_snapshot(&source.screen().binary_snapshot())
+            .unwrap();
+
+        restored.process(b"e");
+        assert_eq!(restored.screen().cell(1, 0).unwrap().contents(), "e");
+        restored.process(b"\x1b8f");
+        assert_eq!(restored.screen().cell(0, 3).unwrap().contents(), "d");
+        assert_eq!(restored.screen().cell(1, 0).unwrap().contents(), "f");
+    }
+
+    #[test]
     fn version_mismatch_rejects() {
         let p = Parser::new(1, 1, 0);
         let mut bytes = p.screen().binary_snapshot();

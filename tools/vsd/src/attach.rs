@@ -102,10 +102,11 @@ enum SnapshotAck {
 impl SnapshotAck {
     fn reject_reason(reason: u8) -> &'static str {
         match reason {
-            1 => "the renderer and this daemon were built from different \
-                  snapshot versions",
-            2 => "the renderer could not parse the snapshot",
-            3 => "the renderer could not hold a snapshot this large",
+            vss_protocol::REJECT_VERSION_MISMATCH => {
+                "the renderer and this daemon were built from different snapshot versions"
+            }
+            vss_protocol::REJECT_MALFORMED => "the renderer could not parse the snapshot",
+            vss_protocol::REJECT_CAPACITY => "the renderer could not hold a snapshot this large",
             _ => "the renderer refused the snapshot",
         }
     }
@@ -610,11 +611,11 @@ fn handler_main(
 
 /// What the renderer is told when it refused the snapshot (§4.2).
 fn reject_banner(reason: u8) -> String {
-    format!(
-        "\r\nvsd: cannot attach — {}.\r\n     \
-         Rebuild `veter` and `vsd` from the same commit.\r\n",
-        SnapshotAck::reject_reason(reason)
-    )
+    let mut banner = format!("\r\nvsd: cannot attach — {}.\r\n", SnapshotAck::reject_reason(reason));
+    if reason == vss_protocol::REJECT_VERSION_MISMATCH {
+        banner.push_str("     Rebuild `veter` and `vsd` from the same commit.\r\n");
+    }
+    banner
 }
 
 /// Defensive end-of-attach tty restore: read current termios, OR-in

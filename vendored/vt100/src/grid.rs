@@ -165,10 +165,13 @@ impl Grid {
                 "grid snapshot has a zero dimension",
             ));
         }
+        // After writing to the last cell, col == cols records that
+        // the next printable character should wrap. Saving the cursor
+        // can preserve that same pending-wrap position.
         if pos.row >= size.rows
-            || pos.col >= size.cols
+            || pos.col > size.cols
             || saved_pos.row >= size.rows
-            || saved_pos.col >= size.cols
+            || saved_pos.col > size.cols
         {
             return Err(crate::snapshot::SnapshotError::bad_payload(
                 "grid snapshot cursor is outside the grid",
