@@ -75,6 +75,7 @@ pub fn render_layers<T: Renderer>(
     portal_selection: Option<&PortalSelectionCtx>,
     search_overlay: Option<&PortalSearchCtx>,
     vge_selection: Option<&vge::pick::VgeSelection>,
+    vge_hints: &[vge::pick::VgeHintMark],
 ) {
     let mut layers: Vec<(i32, u64, Layer)> = Vec::new();
     for el in vge_state.top_level_sorted() {
@@ -101,7 +102,7 @@ pub fn render_layers<T: Renderer>(
     // unfocused per §13.5).
     let focus_chain = prt_state.focus_chain();
 
-    let host_ctx = vge::render::PickCtx::host(vge_state.on_alt(), vge_selection);
+    let host_ctx = vge::render::PickCtx::host(vge_state.on_alt(), vge_selection, vge_hints);
 
     for (_, _, layer) in layers {
         match layer {
@@ -161,6 +162,7 @@ pub fn render_layers<T: Renderer>(
                     &[],
                     vge::pick::PickRect::UNBOUNDED,
                     vge_selection,
+                    vge_hints,
                 );
             }
         }
@@ -192,6 +194,7 @@ fn render_portal_at<T: Renderer>(
     parent_path: &[String],
     parent_clip: vge::pick::PickRect,
     vge_selection: Option<&vge::pick::VgeSelection>,
+    vge_hints: &[vge::pick::VgeHintMark],
 ) {
     if !portal.is_visible {
         return;
@@ -248,6 +251,7 @@ fn render_portal_at<T: Renderer>(
         on_alt: content.vge.state.on_alt(),
         clip: parent_clip.intersect(vge::pick::PickRect::new(ox_px, oy_px, w_px, h_px)),
         sel: vge_selection,
+        hints: vge_hints,
     };
 
     // 1. Cells. The focused leaf passes its cursor cell down so
@@ -433,6 +437,7 @@ fn render_portal_at<T: Renderer>(
                     &path,
                     pick_ctx.clip,
                     vge_selection,
+                    vge_hints,
                 );
             }
         }

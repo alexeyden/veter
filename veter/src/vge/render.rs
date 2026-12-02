@@ -9,7 +9,7 @@ use imgref::ImgRef;
 use vge_protocol::command::{Color, ConcreteStyle, DrawCmd, Style};
 use vge_protocol::path::{arc_to_beziers, PathNode, PathSegment};
 
-use super::pick::{PickItem, PickKind, PickLocator, PickRect, VgeSelKind, VgeSelection};
+use super::pick::{PickItem, PickKind, PickLocator, PickRect, VgeHintMark, VgeSelKind, VgeSelection};
 use veter_host::vge::state::{UploadedImage, VgeState};
 use crate::renderer::TerminalRenderer;
 
@@ -31,27 +31,43 @@ pub struct PickCtx<'a> {
     pub clip: PickRect,
     /// The selected text run, if any — not necessarily in this scope.
     pub sel: Option<&'a VgeSelection>,
+    /// Hint mode's spans, from every scope. Each command checks whether
+    /// any of them target it, the same way `sel` does; there can be
+    /// many per screen, so unlike the selection they are a list.
+    pub hints: &'a [VgeHintMark],
 }
 
 impl<'a> PickCtx<'a> {
     /// The host scope with no clip — the top of a render pass.
-    pub fn host(on_alt: bool, sel: Option<&'a VgeSelection>) -> Self {
+    pub fn host(on_alt: bool, sel: Option<&'a VgeSelection>, hints: &'a [VgeHintMark]) -> Self {
         Self {
             path_id: 0,
             on_alt,
             clip: PickRect::UNBOUNDED,
             sel,
+            hints,
         }
     }
 }
 
-/// How the command about to be painted is selected, if it is.
+/// How the command about to be painted is marked, if it is.
 #[derive(Clone, Copy)]
-enum Selected {
-    /// A byte range of a text run, drawn reverse-video.
-    TextRange(usize, usize),
+enum Selected<'a> {
+    /// A text run. `range` is the user's selection, drawn reverse-video;
+    /// `hints` are hint-mode spans, painted as a search-coloured bar
+    /// under the glyphs.
+    Text {
+        range: Option<(usize, usize)>,
+        hints: &'a [(usize, usize)],
+    },
     /// A whole image, drawn with a selection outline.
     Whole,
+}
+
+/// The user's selection resolved against one command.
+enum SelectionMark {
+    Text(usize, usize),
+    Image,
 }
 
 /// What `render_cmd` reports back about a command it just drew, for
@@ -236,7 +252,7 @@ pub fn render_elements<T: Renderer>(
     _screen_cols: u16,
     scrollback: usize,
 ) {
-    let ctx = PickCtx::host(state.on_alt(), None);
+    let ctx = PickCtx::host(state.on_alt(), None, &[]);
     for el in state.top_level_sorted() {
         render_one_top_level(
             canvas,
@@ -420,22 +436,49 @@ fn render_element<T: Renderer>(
 
     // Element's own commands render ON TOP of children (§9.2).
     for (cmd_index, cmd) in el.commands.iter().enumerate() {
-        // Does the active text selection live in this command? The
-        // interned path is only meaningful during the frame that
-        // interned it, which is exactly now.
-        let selected = ctx.sel.and_then(|s| {
+        // Does the active text selection — or a hint span — live in this
+        // command? The interned path is only meaningful during the frame
+        // that interned it, which is exactly now.
+        let cmd_index = cmd_index as u32;
+        let hints_here: Vec<(usize, usize)> = {
             let path = renderer.pick.path(ctx.path_id);
-            if !s.targets(path, ctx.on_alt, el.creation_seq, cmd_index as u32) {
-                return None;
+            match cmd {
+                DrawCmd::DrawText { .. } => ctx
+                    .hints
+                    .iter()
+                    .filter(|h| h.targets(path, ctx.on_alt, el.creation_seq, cmd_index))
+                    .map(|h| (h.start, h.end))
+                    .collect(),
+                _ => Vec::new(),
             }
-            match s.kind {
-                VgeSelKind::Text { .. } => {
-                    let (a, b) = s.text_range()?;
-                    Some(Selected::TextRange(a, b))
+        };
+        let selected = {
+            let path = renderer.pick.path(ctx.path_id);
+            let selection = ctx.sel.and_then(|s| {
+                if !s.targets(path, ctx.on_alt, el.creation_seq, cmd_index) {
+                    return None;
                 }
-                VgeSelKind::Image => Some(Selected::Whole),
+                match s.kind {
+                    VgeSelKind::Text { .. } => {
+                        let (a, b) = s.text_range()?;
+                        Some(SelectionMark::Text(a, b))
+                    }
+                    VgeSelKind::Image => Some(SelectionMark::Image),
+                }
+            });
+            match selection {
+                Some(SelectionMark::Image) => Some(Selected::Whole),
+                Some(SelectionMark::Text(a, b)) => Some(Selected::Text {
+                    range: Some((a, b)),
+                    hints: &hints_here,
+                }),
+                None if !hints_here.is_empty() => Some(Selected::Text {
+                    range: None,
+                    hints: &hints_here,
+                }),
+                None => None,
             }
-        });
+        };
         let shape = render_cmd(
             canvas,
             renderer,
@@ -460,7 +503,7 @@ fn render_element<T: Renderer>(
                     path_id: ctx.path_id,
                     on_alt: ctx.on_alt,
                     creation_seq: el.creation_seq,
-                    cmd_index: cmd_index as u32,
+                    cmd_index,
                 },
                 kind: shape.kind,
                 local: shape.local,
@@ -509,7 +552,7 @@ fn render_cmd<T: Renderer>(
     cell_h: f32,
     stroke_scale: f32,
     scale: f32,
-    selected: Option<Selected>,
+    selected: Option<Selected<'_>>,
 ) -> Option<PickShape> {
     match cmd {
         DrawCmd::FillRectangles { fill, rects } => {
@@ -550,6 +593,23 @@ fn render_cmd<T: Renderer>(
             // Baseline drop scales with the glyphs so the text stays pinned
             // to its origin under zoom.
             let baseline_y = oy + origin.y * cell_h + renderer.ascent() * scale;
+            let (range, hints) = match selected {
+                Some(Selected::Text { range, hints }) => (range, hints),
+                _ => (None, &[] as &[(usize, usize)]),
+            };
+            // A hint span comes from a scan of the text as it was last
+            // frame; drop anything that no longer lands on a character
+            // boundary of the current run.
+            let hints: Vec<(usize, usize)> = hints
+                .iter()
+                .copied()
+                .filter(|&(a, b)| {
+                    b > a
+                        && b <= text.len()
+                        && text.is_char_boundary(a)
+                        && text.is_char_boundary(b)
+                })
+                .collect();
             let run = renderer.draw_vge_text_selected(
                 canvas,
                 baseline_x,
@@ -559,10 +619,8 @@ fn render_cmd<T: Renderer>(
                 *align,
                 *font_style,
                 scale,
-                match selected {
-                    Some(Selected::TextRange(a, b)) => Some((a, b)),
-                    _ => None,
-                },
+                range,
+                &hints,
             );
             // The pickable box is the run's line box: its top edge is
             // the text origin row (the baseline sits exactly
@@ -899,6 +957,7 @@ fn resolved_color(style: &Style, styles: &HashMap<String, ConcreteStyle>) -> Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vge::pick::stop_x_for_byte;
     use femtovg::renderer::Void;
     use std::cell::Cell;
     use veter_host::vge::state::{Element, UploadedImage};
@@ -985,8 +1044,18 @@ mod tests {
         state: &VgeState,
         sel: Option<&VgeSelection>,
     ) {
+        render_with(canvas, tr, state, sel, &[]);
+    }
+
+    fn render_with(
+        canvas: &mut Canvas<Void>,
+        tr: &mut TerminalRenderer,
+        state: &VgeState,
+        sel: Option<&VgeSelection>,
+        hints: &[VgeHintMark],
+    ) {
         tr.pick.clear();
-        let ctx = PickCtx::host(state.on_alt(), sel);
+        let ctx = PickCtx::host(state.on_alt(), sel, hints);
         for el in state.top_level_sorted() {
             render_one_top_level(canvas, tr, state, el, 0, 24, 0, ctx);
         }
@@ -1003,6 +1072,7 @@ mod tests {
                 head,
                 dragging: false,
             },
+            hint_kind: None,
         }
     }
 
@@ -1013,6 +1083,7 @@ mod tests {
             creation_seq: seq,
             cmd_index: 0,
             kind: VgeSelKind::Image,
+            hint_kind: None,
         }
     }
 
@@ -1097,6 +1168,49 @@ mod tests {
 
         // A row above the run is a miss.
         assert!(tr.pick.hit(1.0 * cw + 1.0, 1.0 * ch).is_none());
+    }
+
+    /// A hint's label anchor is the run position just past the matched
+    /// bytes, taken from the pick's own stops — the measurements the
+    /// draw used — rather than from a second layout pass.
+    #[test]
+    fn hint_mark_end_maps_to_the_measured_run_position() {
+        let (mut canvas, mut tr) = harness();
+        let (cw, ch) = (tr.cell_width, tr.cell_height);
+
+        let text = "see https://example.com";
+        let mut state = VgeState::new();
+        state
+            .elements_mut()
+            .insert("e".into(), element(vec![draw_text_at(1.0, 2.0, text)]));
+
+        let mark = VgeHintMark {
+            path: Vec::new(),
+            on_alt: false,
+            creation_seq: 7,
+            cmd_index: 0,
+            start: 4,
+            end: 23,
+            kind: crate::hints::HintKind::Url,
+        };
+        render_with(&mut canvas, &mut tr, &state, None, std::slice::from_ref(&mark));
+
+        let item = tr
+            .pick
+            .find_text(&[], false, 7, 0)
+            .expect("the run was painted");
+        assert!(mark.targets(&[], false, 7, 0));
+        let PickKind::Text { stops, .. } = item.kind else {
+            panic!("expected a text pick item");
+        };
+        let x = stop_x_for_byte(tr.pick.stops(stops), mark.end).expect("end boundary");
+        let (dx, dy) = item
+            .to_device
+            .transform_point(item.local.x + x, item.local.y);
+        // The line box starts on the origin row and the anchor is past
+        // the run's start; the exact glyph widths are the font's.
+        assert!((dy - 2.0 * ch).abs() < 0.01, "dy = {dy}");
+        assert!(dx > 1.0 * cw, "dx = {dx}");
     }
 
     #[test]

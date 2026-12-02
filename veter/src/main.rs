@@ -1123,6 +1123,10 @@ struct SearchState {
     /// viewport is scrolled to). Always `< matches.len()` when
     /// non-empty; `0` if empty.
     current: usize,
+    /// Hint mode's spans inside VGE `DrawText` runs of the target leaf,
+    /// scanned from the last painted frame's pick index. Rebuilt every
+    /// frame in `recompute_labels`; empty in query mode.
+    vge_hints: Vec<vge::pick::VgeHintMark>,
     /// Flash.nvim-style jump labels for the currently-visible matches.
     /// Recomputed every frame in `recompute_labels`. Drives both
     /// rendering (`draw_jump_labels`) and the label-key dispatch in
@@ -1154,37 +1158,93 @@ struct ExpandState {
     head: (i64, u16),
 }
 
-/// One flash jump label: a key, the match it acts on, and the cell the
-/// glyph is drawn at (just past the end of that match's word, in the
-/// target leaf's absolute scrollback coords).
+/// What a jump label's key acts on — a span of grid cells, or a byte
+/// range inside one VGE `DrawText` run.
 ///
-/// The label carries its match rather than an index into
-/// `SearchState::matches`. Labels are rebuilt once per frame, but the
-/// match list is rebuilt whenever a PTY tick changes the target, and a
-/// tick lands between a frame and the keypress that answers it all the
-/// time under a busy program. An index then names whatever match moved
-/// into that slot — a hint that scrolled in, or one past the end —
-/// so the key acted on something other than the glyph the user read.
-/// Absolute lines don't renumber, so the span stays true to what was
-/// drawn.
-#[derive(Clone, Copy, Debug)]
+/// The label carries its target rather than an index into a list.
+/// Labels are rebuilt once per frame, but the lists they come from are
+/// rebuilt whenever a PTY tick changes the target, and a tick lands
+/// between a frame and the keypress that answers it all the time under a
+/// busy program. An index then names whatever moved into that slot — a
+/// hint that scrolled in, or one past the end — so the key acted on
+/// something other than the glyph the user read. Absolute lines and
+/// command identities don't renumber, so the target stays true to what
+/// was drawn.
+#[derive(Clone, Debug)]
+enum JumpTarget {
+    /// A span in the target leaf's vt100 grid.
+    Grid {
+        span: search::MatchSpan,
+        /// Where the lowercase label is drawn: just past the end of the
+        /// match's word (query mode) or exactly past the hint span
+        /// (hints mode).
+        anchor_line: i64,
+        anchor_col: u16,
+        /// Where to draw the *shifted* form of the label, which selects
+        /// the whole logical line rather than the word (see
+        /// [`App::select_line_at_match`]). Sits just past the end of
+        /// that line, so the pair reads as "lowercase here takes the
+        /// word, uppercase there takes the line".
+        ///
+        /// `None` when it would be noise: the line is blank, the glyph
+        /// would land on the word label, another label on the same
+        /// logical line already carries it, or the mode has no
+        /// whole-line gesture at all.
+        line_anchor: Option<(i64, u16)>,
+    },
+    /// A byte range of a VGE `DrawText` run.
+    Vge(vge::pick::VgeHintMark),
+}
+
+impl JumpTarget {
+    /// The grid span, for the query-mode code that only ever sees grid
+    /// labels.
+    fn grid_span(&self) -> Option<search::MatchSpan> {
+        match self {
+            JumpTarget::Grid { span, .. } => Some(*span),
+            JumpTarget::Vge(_) => None,
+        }
+    }
+}
+
+/// One flash jump label: a key, the target it acts on, and where its
+/// glyph is drawn.
+#[derive(Clone, Debug)]
 struct JumpLabel {
-    span: search::MatchSpan,
-    /// Hint mode's classification of `span`; `None` in query mode.
+    target: JumpTarget,
+    /// Hint mode's classification of the target; `None` in query mode
+    /// and for a pointer-driven selection.
     kind: Option<hints::HintKind>,
     ch: char,
-    anchor_line: i64,
-    anchor_col: u16,
-    /// Where to draw the *shifted* form of `ch`, which selects the whole
-    /// logical line rather than the word (see [`App::select_line_at_match`]).
-    /// Sits just past the end of that line, so the pair reads as
-    /// "lowercase here takes the word, uppercase there takes the line".
-    ///
-    /// `None` when it would be noise: the line is blank, the glyph
-    /// would land on the word label, or another label on the same
-    /// logical line already carries it — every label on a line selects
-    /// the same line, so one marker is enough.
-    line_anchor: Option<(i64, u16)>,
+}
+
+/// Identity of a label's target across frames, for keeping a carried
+/// letter on the same hint while other hints scroll past it.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum LabelKey {
+    Grid(i64, u16),
+    Vge(Vec<String>, bool, u64, u32, usize, usize),
+}
+
+/// One hint found in a VGE run, with where its label anchor — the run
+/// position just past the match — sits in device pixels.
+struct VgeHintHit {
+    mark: vge::pick::VgeHintMark,
+    anchor: (f32, f32),
+}
+
+fn label_key(target: &JumpTarget) -> LabelKey {
+    match target {
+        JumpTarget::Grid { span, .. } => LabelKey::Grid(span.line, span.col_start),
+        JumpTarget::Vge(m) => LabelKey::Vge(
+            m.path.clone(),
+            m.on_alt,
+            m.creation_seq,
+            m.cmd_index,
+            m.start,
+            m.end,
+        ),
+    }
 }
 
 impl SearchState {
@@ -1199,6 +1259,7 @@ impl SearchState {
             cache: None,
             matches: Vec::new(),
             current: 0,
+            vge_hints: Vec::new(),
             labels: Vec::new(),
             expand: None,
         }
@@ -1685,14 +1746,15 @@ fn draw_search_bar<T: femtovg::Renderer>(
     // Right-hand chips, in the order they are built. The counter is
     // absent until there is something to count; a query that matches
     // nothing turns it into the warm chip instead.
+    let hint_total = search.matches.len() + search.vge_hints.len();
     let mut chips: Vec<Chip> = Vec::new();
-    if !search.matches.is_empty() {
+    if hint_total > 0 {
         chips.push(Chip {
             // Hint mode has no cursor through the list — every hint on
             // screen is reachable by its own label — so it counts rather
-            // than numbers.
+            // than numbers. Its count spans grid and VGE hints alike.
             label: if hints_mode {
-                format!("{}", search.matches.len())
+                format!("{hint_total}")
             } else {
                 format!("{}/{}", search.current + 1, search.matches.len())
             },
@@ -1745,6 +1807,11 @@ fn draw_search_bar<T: femtovg::Renderer>(
                 if !seen.contains(&k.name()) {
                     seen.push(k.name());
                 }
+            }
+        }
+        for h in &search.vge_hints {
+            if !seen.contains(&h.kind.name()) {
+                seen.push(h.kind.name());
             }
         }
         if seen.is_empty() {
@@ -1910,14 +1977,15 @@ fn draw_jump_labels<T: femtovg::Renderer, CB: vt100::Callbacks>(
     // Leaf geometry: pixel origin + the coords to project a match line
     // into a visible row. Host grid is at (0,0); a portal leaf uses the
     // same origin math as its search highlights.
-    let (origin_x, origin_y, top, scrollback, rows) = if path.is_empty() {
-        let (rows, _) = parser.screen().size();
+    let (origin_x, origin_y, top, scrollback, rows, cols) = if path.is_empty() {
+        let (rows, cols) = parser.screen().size();
         (
             0.0_f32,
             0.0_f32,
             prt.top_of_live_screen(),
             parser.screen().scrollback(),
             rows,
+            cols,
         )
     } else {
         let Some(info) = resolve_portal_target(prt, parser, cell_w, cell_h, path) else {
@@ -1925,8 +1993,15 @@ fn draw_jump_labels<T: femtovg::Renderer, CB: vt100::Callbacks>(
         };
         let top = info.content.children.top_of_live_screen();
         let sb = info.portal.view_offset(info.content);
-        let (rows, _) = info.content.vt.screen().size();
-        (info.origin_x_px, info.origin_y_px, top, sb, rows)
+        let (rows, cols) = info.content.vt.screen().size();
+        (
+            info.origin_x_px,
+            info.origin_y_px,
+            top,
+            sb,
+            rows,
+            cols,
+        )
     };
     let viewport_top = top - scrollback as i64;
 
@@ -1942,9 +2017,11 @@ fn draw_jump_labels<T: femtovg::Renderer, CB: vt100::Callbacks>(
         h: cell_h,
     };
     let mut cmds = Vec::new();
-    let mut draw_one = |ch: char, colour_key: char, line: i64, col: u16| {
-        let row_i = line - viewport_top;
-        if row_i < 0 || row_i >= rows as i64 {
+    // `col`/`row` are leaf-local cells and may be fractional: VGE text
+    // sits at arbitrary sub-cell positions, so its label is placed at the
+    // measured pixel rather than rounded into the grid.
+    let mut draw_at = |ch: char, colour_key: char, col: f32, row: f32| {
+        if row < 0.0 || row >= rows as f32 || col < 0.0 || col >= cols as f32 {
             return;
         }
         let (fill, ink) = jump_label_colors(colour_key);
@@ -1953,8 +2030,8 @@ fn draw_jump_labels<T: femtovg::Renderer, CB: vt100::Callbacks>(
         engine.jump_label(
             &mut cmds,
             px,
-            col as f32,
-            row_i as f32,
+            col,
+            row,
             label,
             renderer::femto_to_command(fill),
             renderer::femto_to_command(ink),
@@ -1962,19 +2039,66 @@ fn draw_jump_labels<T: femtovg::Renderer, CB: vt100::Callbacks>(
     };
 
     for label_info in &search.labels {
-        draw_one(
-            label_info.ch,
-            label_info.ch,
-            label_info.anchor_line,
-            label_info.anchor_col,
-        );
-        if let Some((line, col)) = label_info.line_anchor {
-            for upper in label_info.ch.to_uppercase() {
-                draw_one(upper, label_info.ch, line, col);
+        match &label_info.target {
+            JumpTarget::Grid {
+                anchor_line,
+                anchor_col,
+                line_anchor,
+                ..
+            } => {
+                draw_at(
+                    label_info.ch,
+                    label_info.ch,
+                    *anchor_col as f32,
+                    (*anchor_line - viewport_top) as f32,
+                );
+                if let Some((line, col)) = line_anchor {
+                    let row = (*line - viewport_top) as f32;
+                    for upper in label_info.ch.to_uppercase() {
+                        draw_at(upper, label_info.ch, *col as f32, row);
+                    }
+                }
+            }
+            JumpTarget::Vge(mark) => {
+                // The target is re-resolved in *this* frame's pick, whose
+                // stops were measured by the draw that painted it — the
+                // scan that found the hint ran against last frame's.
+                if let Some((col, row)) =
+                    vge_label_cell(tr, mark, (origin_x, origin_y), (cell_w, cell_h))
+                {
+                    draw_at(label_info.ch, label_info.ch, col, row);
+                }
             }
         }
     }
     vge::render::render_chrome(canvas, tr, &cmds, origin_x, origin_y);
+}
+
+/// The leaf-local cell a VGE hint's label is drawn at: just past its
+/// match end, on the run's line. `None` once the run is no longer
+/// painted — the label is then simply not drawn.
+fn vge_label_cell(
+    tr: &renderer::TerminalRenderer,
+    mark: &vge::pick::VgeHintMark,
+    origin: (f32, f32),
+    cell: (f32, f32),
+) -> Option<(f32, f32)> {
+    let item = tr.pick.find_text(
+        &mark.path,
+        mark.on_alt,
+        mark.creation_seq,
+        mark.cmd_index,
+    )?;
+    let vge::pick::PickKind::Text { stops, .. } = item.kind else {
+        return None;
+    };
+    let x = vge::pick::stop_x_for_byte(tr.pick.stops(stops), mark.end)?;
+    let (dx, dy) = item
+        .to_device
+        .transform_point(item.local.x + x, item.local.y);
+    let col = ((dx - origin.0) / cell.0).ceil();
+    let row = ((dy - origin.1) / cell.1).floor();
+    (col.is_finite() && row.is_finite()).then_some((col, row))
 }
 
 /// Distinct, readable background colour for a jump label with key `ch`,
@@ -2886,19 +3010,22 @@ impl App {
                     &mut std::collections::HashSet::new(),
                 );
                 labels.push(JumpLabel {
-                    // The word the next press adds. Informational only:
-                    // expansion dispatches on `ExpandState`, not on this.
-                    span: search::MatchSpan {
-                        line: next_line,
-                        col_start: next_col,
-                        end_line: next_line,
-                        col_end: next_col + 1,
+                    target: JumpTarget::Grid {
+                        // The word the next press adds. Informational
+                        // only: expansion dispatches on `ExpandState`,
+                        // not on this.
+                        span: search::MatchSpan {
+                            line: next_line,
+                            col_start: next_col,
+                            end_line: next_line,
+                            col_end: next_col + 1,
+                        },
+                        anchor_line: next_line,
+                        anchor_col,
+                        line_anchor,
                     },
                     kind: None,
                     ch: exp.ch,
-                    anchor_line: next_line,
-                    anchor_col,
-                    line_anchor,
                 });
             }
             if let Some(s) = self.search.as_mut() {
@@ -2906,28 +3033,38 @@ impl App {
             }
             return;
         }
-        let (path, has_matches) = match self.search.as_ref() {
-            Some(s) => (s.target_path.clone(), !s.matches.is_empty()),
+        let (path, hints_mode) = match self.search.as_ref() {
+            Some(s) => (s.target_path.clone(), s.mode.is_hints()),
             None => return,
         };
         let clear = |app: &mut Self| {
             if let Some(s) = app.search.as_mut() {
                 s.labels.clear();
+                s.vge_hints.clear();
             }
         };
-        if !has_matches {
-            clear(self);
-            return;
-        }
         let Some((viewport_top, rows, cols)) = self.target_viewport(&path) else {
             clear(self);
             return;
         };
+        if hints_mode {
+            self.recompute_hint_labels(&path, viewport_top, rows, cols);
+            return;
+        }
 
-        let hints_mode = self
+        // Typed-query mode: only grid text is indexed, so every candidate
+        // comes from `search.matches`.
+        if let Some(s) = self.search.as_mut() {
+            s.vge_hints.clear();
+        }
+        let has_matches = self
             .search
             .as_ref()
-            .is_some_and(|s| s.mode.is_hints());
+            .is_some_and(|s| !s.matches.is_empty());
+        if !has_matches {
+            clear(self);
+            return;
+        }
         let assigned = {
             let Some(search) = self.search.as_ref() else { return };
             // line -> cache row, for O(1) exclusion-char lookup.
@@ -2942,24 +3079,6 @@ impl App {
                 std::collections::HashSet::new();
             let mut visible: Vec<usize> = Vec::new();
             for (idx, m) in search.matches.iter().enumerate() {
-                // Hint mode has no query, so no keystroke can be
-                // ambiguous and nothing needs excluding — which is also
-                // why it gets the longer alphabet below.
-                //
-                // Visibility is judged on the row the *label* lands on
-                // (`end_line`, where the glyph is anchored below), not on
-                // where the hint starts. The two differ only for a
-                // wrapped hint straddling the viewport edge, and testing
-                // the anchor is what keeps "labelled" and "drawn"
-                // the same set — a label off the bottom of the screen
-                // would still answer its key while showing nothing.
-                if hints_mode {
-                    let row_i = m.end_line - viewport_top;
-                    if (0..rows as i64).contains(&row_i) {
-                        visible.push(idx);
-                    }
-                    continue;
-                }
                 // Build the exclusion set from *every* match in the buffer,
                 // not just the on-screen ones. A label char is only genuine
                 // if appending it to the query narrows to nothing anywhere —
@@ -2985,21 +3104,18 @@ impl App {
                 }
                 visible.push(idx);
             }
-            let alphabet = if hints_mode {
-                HINT_LABEL_ALPHABET
-            } else {
-                JUMP_LABEL_ALPHABET
-            };
             // Last frame's letters, keyed by where each match starts.
-            let previous: std::collections::HashMap<(i64, u16), char> = search
+            let previous: std::collections::HashMap<LabelKey, char> = search
                 .labels
                 .iter()
-                .map(|l| ((l.span.line, l.span.col_start), l.ch))
+                .map(|l| (label_key(&l.target), l.ch))
                 .collect();
             let matches = &search.matches;
-            assign_jump_labels(&visible, &excluded, alphabet, |idx| {
+            assign_jump_labels(&visible, &excluded, JUMP_LABEL_ALPHABET, |idx| {
                 let m = matches[idx];
-                previous.get(&(m.line, m.col_start)).copied()
+                previous
+                    .get(&LabelKey::Grid(m.line, m.col_start))
+                    .copied()
             })
         };
 
@@ -3021,48 +3137,211 @@ impl App {
             else {
                 continue;
             };
-            // A hint already knows its own extent — that's the whole
-            // point of detecting it — so the label goes just past the
-            // span rather than past the word the span starts in. `col_end`
-            // is exclusive, so it *is* the cell after the hint.
-            let (anchor_line, anchor_col) = if hints_mode {
-                (m.end_line, m.col_end.min(cols.saturating_sub(1)))
-            } else {
-                match self.find_word_range(&target, m.line, m.col_start) {
-                    Some((_, (e_line, e_col))) if e_col + 1 < cols => (e_line, e_col + 1),
-                    Some((_, (e_line, e_col))) => (e_line, e_col),
-                    // Match start isn't a word cell (e.g. query was
-                    // whitespace) — fall back to the match start.
-                    None => (m.line, m.col_start),
-                }
+            let (anchor_line, anchor_col) = match self.find_word_range(&target, m.line, m.col_start)
+            {
+                Some((_, (e_line, e_col))) if e_col + 1 < cols => (e_line, e_col + 1),
+                Some((_, (e_line, e_col))) => (e_line, e_col),
+                // Match start isn't a word cell (e.g. query was
+                // whitespace) — fall back to the match start.
+                None => (m.line, m.col_start),
             };
-            // No whole-line markers in hint mode: the span is exact, so
-            // the coarser "take the line" action has nothing to add, and
-            // a screen carrying thirty hints would carry thirty markers.
-            let line_anchor = if hints_mode {
-                None
-            } else {
-                self.whole_line_anchor(
-                    &target,
-                    m.line,
-                    cols,
-                    (anchor_line, anchor_col),
-                    &mut lines_marked,
-                )
-            };
-            let kind = self.search.as_ref().and_then(|s| s.hint_kind(idx));
+            let line_anchor = self.whole_line_anchor(
+                &target,
+                m.line,
+                cols,
+                (anchor_line, anchor_col),
+                &mut lines_marked,
+            );
             jump_labels.push(JumpLabel {
-                span: m,
-                kind,
+                target: JumpTarget::Grid {
+                    span: m,
+                    anchor_line,
+                    anchor_col,
+                    line_anchor,
+                },
+                kind: None,
                 ch,
-                anchor_line,
-                anchor_col,
-                line_anchor,
             });
         }
         if let Some(s) = self.search.as_mut() {
             s.labels = jump_labels;
         }
+    }
+
+    /// Hint mode's label pass: grid hints and hints inside VGE `DrawText`
+    /// runs, merged into one screen-reading-order list and labelled from
+    /// [`HINT_LABEL_ALPHABET`].
+    ///
+    /// VGE geometry comes from the render pass's pick index — the same
+    /// measurements that painted the glyphs — rather than from a second
+    /// layout walk. The index is the one the previous frame built; text
+    /// is read from live state, so only a run that appeared or moved
+    /// since that frame waits one frame for its label.
+    fn recompute_hint_labels(&mut self, path: &[String], viewport_top: i64, rows: u16, cols: u16) {
+        struct Cand {
+            key: LabelKey,
+            pos: (f32, f32),
+            target: JumpTarget,
+            kind: Option<hints::HintKind>,
+        }
+
+        let (origin_x, origin_y, cell_w, cell_h) = match self.term_renderer.as_ref() {
+            Some(tr) => (
+                tr.pick.path_origin(path).map_or(0.0, |o| o.0),
+                tr.pick.path_origin(path).map_or(0.0, |o| o.1),
+                tr.cell_width,
+                tr.cell_height,
+            ),
+            None => (0.0, 0.0, 1.0, 1.0),
+        };
+        let (leaf_w, leaf_h) = (cols as f32 * cell_w, rows as f32 * cell_h);
+        let mut hits = self.scan_vge_hints(path);
+        // Only what is inside the target leaf's rectangle can show a
+        // label; a run painted beyond the clip must not answer a key the
+        // user cannot see. The renderer highlights exactly the marks
+        // stored here, so filtering before the store keeps "labelled"
+        // and "washed" the same set.
+        hits.retain(|hit| {
+            let (x, y) = hit.anchor;
+            (origin_x..origin_x + leaf_w).contains(&x)
+                && (origin_y..origin_y + leaf_h).contains(&y)
+        });
+        if let Some(s) = self.search.as_mut() {
+            s.vge_hints = hits.iter().map(|h| h.mark.clone()).collect();
+        }
+
+        let mut cands: Vec<Cand> = Vec::new();
+        {
+            let Some(search) = self.search.as_ref() else { return };
+            for (idx, m) in search.matches.iter().enumerate() {
+                // The label lands on `end_line`, so that row decides
+                // whether the hint is on screen — a hint whose start is
+                // just above the viewport edge still has a label to
+                // draw.
+                let row_i = m.end_line - viewport_top;
+                if !(0..rows as i64).contains(&row_i) {
+                    continue;
+                }
+                cands.push(Cand {
+                    key: LabelKey::Grid(m.line, m.col_start),
+                    pos: (
+                        origin_x + f32::from(m.col_end) * cell_w,
+                        origin_y + row_i as f32 * cell_h,
+                    ),
+                    target: JumpTarget::Grid {
+                        span: *m,
+                        anchor_line: m.end_line,
+                        anchor_col: m.col_end.min(cols.saturating_sub(1)),
+                        // No whole-line markers in hint mode: the span
+                        // is exact, so "take the line" has nothing to
+                        // add and a screen of thirty hints would carry
+                        // thirty markers.
+                        line_anchor: None,
+                    },
+                    kind: search.hint_kind(idx),
+                });
+            }
+        }
+        for hit in hits {
+            let mark = hit.mark;
+            cands.push(Cand {
+                key: LabelKey::Vge(
+                    mark.path.clone(),
+                    mark.on_alt,
+                    mark.creation_seq,
+                    mark.cmd_index,
+                    mark.start,
+                    mark.end,
+                ),
+                pos: hit.anchor,
+                kind: Some(mark.kind),
+                target: JumpTarget::Vge(mark),
+            });
+        }
+        cands.sort_by(|a, b| {
+            a.pos
+                .1
+                .total_cmp(&b.pos.1)
+                .then(a.pos.0.total_cmp(&b.pos.0))
+        });
+
+        let previous: std::collections::HashMap<LabelKey, char> = self
+            .search
+            .as_ref()
+            .map(|s| {
+                s.labels
+                    .iter()
+                    .map(|l| (label_key(&l.target), l.ch))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let visible: Vec<usize> = (0..cands.len()).collect();
+        let assigned = assign_jump_labels(
+            &visible,
+            &std::collections::HashSet::new(),
+            HINT_LABEL_ALPHABET,
+            |idx| previous.get(&cands[idx].key).copied(),
+        );
+        let labels: Vec<JumpLabel> = assigned
+            .into_iter()
+            .filter_map(|(idx, ch)| {
+                let cand = cands.get(idx)?;
+                Some(JumpLabel {
+                    target: cand.target.clone(),
+                    kind: cand.kind,
+                    ch,
+                })
+            })
+            .collect();
+        if let Some(s) = self.search.as_mut() {
+            s.labels = labels;
+        }
+    }
+
+    /// Detect hints in the VGE `DrawText` runs the target leaf painted
+    /// last frame.
+    ///
+    /// Text is read from live engine state (so a run rewritten since
+    /// that frame is scanned as it is now); the geometry — where the
+    /// match ends in device pixels — comes from the pick index, whose
+    /// stops are the character boundaries the draw itself measured.
+    fn scan_vge_hints(&self, path: &[String]) -> Vec<VgeHintHit> {
+        let Some(tr) = self.term_renderer.as_ref() else {
+            return Vec::new();
+        };
+        let Some(state) = self.vge_state_for_path(path) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for item in tr.pick.items_in_path(path) {
+            let vge::pick::PickKind::Text { stops, .. } = item.kind else {
+                continue;
+            };
+            let Some(vge::command::DrawCmd::DrawText { text, .. }) = item.resolve(state) else {
+                continue;
+            };
+            for h in hints::find_hints_in_text(text, &self.hint_config) {
+                let Some(x) = vge::pick::stop_x_for_byte(tr.pick.stops(stops), h.end) else {
+                    continue;
+                };
+                let (ax, ay) = item
+                    .to_device
+                    .transform_point(item.local.x + x, item.local.y);
+                out.push(VgeHintHit {
+                    mark: vge::pick::VgeHintMark {
+                        path: path.to_vec(),
+                        on_alt: item.loc.on_alt,
+                        creation_seq: item.loc.creation_seq,
+                        cmd_index: item.loc.cmd_index,
+                        start: h.start,
+                        end: h.end,
+                        kind: h.kind,
+                    },
+                    anchor: (ax, ay),
+                });
+            }
+        }
+        out
     }
 
     /// Current scrollback offset of the focused-leaf parser; 0 if no
@@ -3341,6 +3620,7 @@ impl App {
             creation_seq: hit.item.loc.creation_seq,
             cmd_index: hit.item.loc.cmd_index,
             kind: vge::pick::VgeSelKind::Image,
+            hint_kind: None,
         })
     }
 
@@ -3389,6 +3669,7 @@ impl App {
                 head: offset,
                 dragging: true,
             },
+            hint_kind: None,
         });
     }
 
@@ -3409,6 +3690,7 @@ impl App {
                 head: run.text.len(),
                 dragging: false,
             },
+            hint_kind: None,
         });
     }
 
@@ -4022,21 +4304,42 @@ impl App {
     /// The kind is remembered so the command that runs next can tell a
     /// URL from a path.
     fn select_hint(&mut self, label: JumpLabel) {
-        let Some(target) = self.search_target() else { return };
-        let (m, kind) = (label.span, label.kind);
-        self.vge_selection = None;
-        self.selection = Some(Selection {
-            target,
-            anchor_line: m.line,
-            anchor_col: m.col_start,
-            head_line: m.end_line,
-            // A selection head is the last selected cell; `col_end` is
-            // one past it.
-            head_col: m.col_end.saturating_sub(1),
-            dragging: false,
-            block_cols: None,
-            hint_kind: kind,
-        });
+        match label.target {
+            JumpTarget::Grid { span: m, .. } => {
+                let Some(target) = self.search_target() else { return };
+                self.vge_selection = None;
+                self.selection = Some(Selection {
+                    target,
+                    anchor_line: m.line,
+                    anchor_col: m.col_start,
+                    head_line: m.end_line,
+                    // A selection head is the last selected cell;
+                    // `col_end` is one past it.
+                    head_col: m.col_end.saturating_sub(1),
+                    dragging: false,
+                    block_cols: None,
+                    hint_kind: label.kind,
+                });
+            }
+            JumpTarget::Vge(mark) => {
+                // A VGE hint selects a byte range of one run through the
+                // same `VgeSelection` a pointer drag builds, so copying,
+                // selection commands and invalidation all work unchanged.
+                self.selection = None;
+                self.vge_selection = Some(vge::pick::VgeSelection {
+                    path: mark.path,
+                    on_alt: mark.on_alt,
+                    creation_seq: mark.creation_seq,
+                    cmd_index: mark.cmd_index,
+                    kind: vge::pick::VgeSelKind::Text {
+                        anchor: mark.start,
+                        head: mark.end,
+                        dragging: false,
+                    },
+                    hint_kind: label.kind,
+                });
+            }
+        }
         self.copy_selection_to_clipboard(true);
         self.selection_fresh = true;
         self.search = None;
@@ -4312,7 +4615,11 @@ impl App {
             && let Some(action) =
                 self.keys.resolve_selection_action(&event.logical_key, &self.modifiers)
         {
-            let kind = self.selection.as_ref().and_then(|s| s.hint_kind);
+            let kind = self
+                .selection
+                .as_ref()
+                .and_then(|s| s.hint_kind)
+                .or_else(|| self.vge_selection.as_ref().and_then(|s| s.hint_kind));
             if let Some(text) = self.extract_selection_text() {
                 let sel = text.trim();
                 if !sel.is_empty() {
@@ -4616,6 +4923,7 @@ impl App {
                     s.editing = !s.mode.is_hints();
                     s.current = 0;
                     s.expand = None;
+                    s.vge_hints.clear();
                     s.labels.clear();
                 }
                 self.recompute_search_matches();
@@ -4674,7 +4982,7 @@ impl App {
                         .iter()
                         .find(|l| l.ch == ch)
                         .or_else(|| labels.iter().find(|l| l.ch == lower))
-                        .copied()
+                        .cloned()
                 });
             match hit {
                 Some(label) => self.select_hint(label),
@@ -4766,14 +5074,18 @@ impl App {
                     // the same key selects the whole line it sits on.
                     && let Some((span, whole_line)) = shifted_label(ch)
                         .and_then(|lower| {
-                            search.labels.iter().find(|l| l.ch == lower).map(|l| (l.span, true))
+                            search
+                                .labels
+                                .iter()
+                                .find(|l| l.ch == lower)
+                                .and_then(|l| l.target.grid_span().map(|s| (s, true)))
                         })
                         .or_else(|| {
                             search
                                 .labels
                                 .iter()
                                 .find(|l| l.ch == ch)
-                                .map(|l| (l.span, false))
+                                .and_then(|l| l.target.grid_span().map(|s| (s, false)))
                         })
                 {
                     let would_narrow = search.editing
@@ -6198,6 +6510,9 @@ impl ApplicationHandler for App {
                         portal_sel_ctx.as_ref(),
                         search_ctx.as_ref(),
                         self.vge_selection.as_ref(),
+                        self.search
+                            .as_ref()
+                            .map_or(&[], |s| s.vge_hints.as_slice()),
                     );
 
                     // Jump labels, then the search input bar — both drawn

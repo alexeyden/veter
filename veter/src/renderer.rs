@@ -2164,19 +2164,23 @@ impl TerminalRenderer {
         scale: f32,
     ) -> TextExtent {
         self.draw_vge_text_selected(
-            canvas, x_px, y_px, text, color, align, font_style, scale, None,
+            canvas, x_px, y_px, text, color, align, font_style, scale, None, &[],
         )
         .extent
     }
 
-    /// [`Self::draw_vge_text`] with a byte range drawn selected.
+    /// [`Self::draw_vge_text`] with a byte range drawn selected and any
+    /// number of hint spans washed.
     ///
     /// The selected span gets the grid's reverse-video treatment rather
     /// than a translucent wash: the run paints normally, a bar in the
     /// text's own colour covers the selected span, and the run is
     /// redrawn in the terminal background colour scissored to that bar.
-    /// Both passes come off the same [`TextLayout`], so the highlight
-    /// cannot land half a glyph away from the text it marks.
+    /// Hint spans instead get the grid search-highlight colour, painted
+    /// *under* the glyphs, so a hint mode screen reads the same whether
+    /// the text is grid cells or a VGE run. All the geometry comes off
+    /// the same [`TextLayout`], so nothing can land half a glyph away
+    /// from the text it marks.
     #[allow(clippy::too_many_arguments)]
     pub fn draw_vge_text_selected<T: Renderer>(
         &mut self,
@@ -2189,6 +2193,7 @@ impl TerminalRenderer {
         font_style: vge::command::FontStyle,
         scale: f32,
         selected: Option<(usize, usize)>,
+        hints: &[(usize, usize)],
     ) -> TextRun {
         if text.is_empty() {
             return TextRun {
@@ -2202,6 +2207,26 @@ impl TerminalRenderer {
 
         let layout = self.layout_vge_text(text, x_px, align, font_style, scale);
         let extent = layout.extent();
+        // Hint spans are a background wash: the bars go down first and
+        // the glyphs are drawn over them in their own colour. Same
+        // colour the grid's search highlights use, so hint mode reads
+        // the same over cells and over VGE.
+        if !hints.is_empty() {
+            let top = y_px - self.ascent * scale;
+            let height = self.cell_height * scale;
+            let mut bars = Path::new();
+            for &(start, end) in hints {
+                if end <= start {
+                    continue;
+                }
+                let x0 = layout.x_of_byte(start);
+                let x1 = layout.x_of_byte(end);
+                if x1 > x0 {
+                    bars.rect(x0, top, x1 - x0, height);
+                }
+            }
+            canvas.fill_path(&bars, &Paint::color(self.search_match));
+        }
         // The colour a selected span's glyphs are redrawn in: the
         // terminal's own background, so VGE text reverse-videos against
         // the same ground a selected grid cell does — theme included.
@@ -2998,6 +3023,7 @@ impl TerminalRenderer {
         portal_selection: Option<&prt::render::PortalSelectionCtx>,
         search_overlay: Option<&prt::render::PortalSearchCtx>,
         vge_selection: Option<&crate::vge::pick::VgeSelection>,
+        vge_hints: &[crate::vge::pick::VgeHintMark],
     ) {
         let (rows, cols) = screen.size();
         let (cursor_row, cursor_col) = screen.cursor_position();
@@ -3060,6 +3086,7 @@ impl TerminalRenderer {
             portal_selection,
             search_overlay,
             vge_selection,
+            vge_hints,
         );
 
         // Draw scrollbar when scrolled back

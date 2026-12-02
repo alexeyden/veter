@@ -9,6 +9,12 @@
 //! scroll-to-match, selection) neither knows nor cares which producer
 //! filled the list.
 //!
+//! VGE clients draw their text as `DrawText` runs rather than grid
+//! cells. A run has no rows or columns to map into, so
+//! [`find_hints_in_text`] runs the same detectors over its string and
+//! returns byte ranges; the caller (the renderer's pick index) owns the
+//! geometry.
+//!
 //! Two things differ from search and drive the design:
 //!
 //! * **Spans may cross a soft wrap.** A long URL in a 100-column
@@ -98,6 +104,19 @@ pub struct Hint {
     pub kind: HintKind,
 }
 
+/// A hint detected in a standalone string, as a byte range into it.
+///
+/// This is what a VGE `DrawText` run yields: the run has no grid rows or
+/// columns to map into, so the range stays in the string the client sent.
+/// The caller owns the geometry — the renderer's pick index measured the
+/// character boundaries when it drew the run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextHint {
+    pub start: usize,
+    pub end: usize,
+    pub kind: HintKind,
+}
+
 /// What [`find_hints`] should look for. Resolved from `[hints]` once at
 /// startup; see `config::Config::hint_config`.
 #[derive(Clone, Debug, Default)]
@@ -132,9 +151,8 @@ impl HintConfig {
 /// the rest are considered in (priority, position, length) order and
 /// each is kept only if it doesn't touch one already kept.
 pub fn find_hints(index: &TextIndex, cfg: &HintConfig) -> Vec<Hint> {
-    let kinds = &cfg.kinds;
     let mut out = Vec::new();
-    if kinds.is_empty() {
+    if cfg.kinds.is_empty() {
         return out;
     }
     for logical in logical_lines(index) {
@@ -142,45 +160,7 @@ pub fn find_hints(index: &TextIndex, cfg: &HintConfig) -> Vec<Hint> {
         if bytes.is_empty() {
             continue;
         }
-        let mut cands: Vec<Cand> = Vec::new();
-        for (prio, &kind) in kinds.iter().enumerate() {
-            scan(bytes, kind, prio, cfg, &mut cands);
-        }
-        if cands.is_empty() {
-            continue;
-        }
-        // A candidate lying wholly inside a longer one is a fragment of
-        // it — the UUID directory in a scratchpad path, the hash in a
-        // URL — and the enclosing span is what the user means to act on,
-        // whatever order the kinds are in. Priority only decides real
-        // collisions: spans that overlap without one containing the other,
-        // or the same span claimed by two kinds.
-        let fragment = |c: &Cand| {
-            cands.iter().any(|d| {
-                d.start <= c.start && c.end <= d.end && d.end - d.start > c.end - c.start
-            })
-        };
-        let mut cands: Vec<Cand> = {
-            let keep: Vec<bool> = cands.iter().map(|c| !fragment(c)).collect();
-            cands
-                .into_iter()
-                .zip(keep)
-                .filter_map(|(c, k)| k.then_some(c))
-                .collect()
-        };
-        // Priority first, then leftmost, then longest — so a tie between
-        // two same-kind candidates (the `://` and `www.` halves of one
-        // URL) resolves to the one that starts earlier and covers more.
-        cands.sort_by_key(|c| (c.prio, c.start, std::cmp::Reverse(c.end)));
-        let mut kept: Vec<Cand> = Vec::new();
-        for c in cands {
-            if kept.iter().any(|k| c.start < k.end && k.start < c.end) {
-                continue;
-            }
-            kept.push(c);
-        }
-        kept.sort_by_key(|c| c.start);
-        for c in kept {
+        for c in scan_candidates(bytes, cfg) {
             let (line, col_start) = logical.locate_start(c.start);
             let (end_line, col_end) = logical.locate_end(c.end);
             // A span that came out empty in cell terms (all-zero-width
@@ -201,6 +181,73 @@ pub fn find_hints(index: &TextIndex, cfg: &HintConfig) -> Vec<Hint> {
         }
     }
     out
+}
+
+/// Scan one standalone string — a VGE `DrawText` run — for hints,
+/// returning byte ranges into it.
+///
+/// Unlike [`find_hints`] there is no wrap joining and no grid mapping:
+/// a run is one line by construction (§7.4), and the caller owns its
+/// geometry. Detection itself is the same pipeline, so a URL inside a
+/// VGE run is recognised exactly as it would be in the grid.
+pub fn find_hints_in_text(text: &str, cfg: &HintConfig) -> Vec<TextHint> {
+    if cfg.kinds.is_empty() || text.is_empty() {
+        return Vec::new();
+    }
+    scan_candidates(text.as_bytes(), cfg)
+        .into_iter()
+        .map(|c| TextHint {
+            start: c.start,
+            end: c.end,
+            kind: c.kind,
+        })
+        .collect()
+}
+
+/// Run every enabled detector over one logical line and resolve the
+/// result to non-overlapping spans, in reading order.
+///
+/// Shared by the grid and standalone-string entry points: the scanners,
+/// fragment elimination and priority rules are the same for both, only
+/// the coordinate mapping differs.
+fn scan_candidates(bytes: &[u8], cfg: &HintConfig) -> Vec<Cand> {
+    let mut cands: Vec<Cand> = Vec::new();
+    for (prio, &kind) in cfg.kinds.iter().enumerate() {
+        scan(bytes, kind, prio, cfg, &mut cands);
+    }
+    if cands.is_empty() {
+        return cands;
+    }
+    // A candidate lying wholly inside a longer one is a fragment of
+    // it — the UUID directory in a scratchpad path, the hash in a
+    // URL — and the enclosing span is what the user means to act on,
+    // whatever order the kinds are in. Priority only decides real
+    // collisions: spans that overlap without one containing the other,
+    // or the same span claimed by two kinds.
+    let fragment = |c: &Cand| {
+        cands.iter().any(|d| {
+            d.start <= c.start && c.end <= d.end && d.end - d.start > c.end - c.start
+        })
+    };
+    let keep: Vec<bool> = cands.iter().map(|c| !fragment(c)).collect();
+    let mut cands: Vec<Cand> = cands
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(c, k)| k.then_some(c))
+        .collect();
+    // Priority first, then leftmost, then longest — so a tie between
+    // two same-kind candidates (the `://` and `www.` halves of one
+    // URL) resolves to the one that starts earlier and covers more.
+    cands.sort_by_key(|c| (c.prio, c.start, std::cmp::Reverse(c.end)));
+    let mut kept: Vec<Cand> = Vec::new();
+    for c in cands {
+        if kept.iter().any(|k| c.start < k.end && k.start < c.end) {
+            continue;
+        }
+        kept.push(c);
+    }
+    kept.sort_by_key(|c| c.start);
+    kept
 }
 
 struct Cand {
@@ -1369,5 +1416,60 @@ mod tests {
     #[test]
     fn empty_kind_list_finds_nothing() {
         assert!(hints_with("https://example.com", 80, &[]).is_empty());
+    }
+
+    /// A VGE `DrawText` run is scanned on its own, and the result indexes
+    /// the client's string — that range is what a hint selection copies.
+    #[test]
+    fn text_hints_report_byte_offsets() {
+        let text = "see https://example.com/a/b now";
+        let found = find_hints_in_text(text, &HintConfig::all());
+        let urls: Vec<&str> = found
+            .iter()
+            .filter(|h| h.kind == HintKind::Url)
+            .map(|h| &text[h.start..h.end])
+            .collect();
+        assert_eq!(urls, vec!["https://example.com/a/b"]);
+    }
+
+    /// The same overlap rules as the grid: a URL swallows the hash-shaped
+    /// tail of its path.
+    #[test]
+    fn text_hints_resolve_overlap_by_priority() {
+        let text = "https://git.example.com/c/9e122cbf";
+        let found = find_hints_in_text(text, &HintConfig::all());
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].kind, HintKind::Url);
+        assert_eq!(&text[found[0].start..found[0].end], text);
+    }
+
+    #[test]
+    fn text_hints_honour_the_enabled_kinds() {
+        let cfg = HintConfig {
+            kinds: vec![HintKind::Path],
+            extra_file_extensions: Vec::new(),
+        };
+        let text = "see https://example.com/a and /etc/hosts";
+        let found = find_hints_in_text(text, &cfg);
+        assert_eq!(found.len(), 1);
+        assert_eq!(&text[found[0].start..found[0].end], "/etc/hosts");
+    }
+
+    /// Offsets index the original string, never a byte inside a UTF-8
+    /// character: the selection built from them must be sliceable.
+    #[test]
+    fn text_hint_offsets_are_char_boundaries() {
+        let text = "链接 https://example.com/路径 结束";
+        let found = find_hints_in_text(text, &HintConfig::all());
+        assert!(!found.is_empty());
+        assert!(
+            found
+                .iter()
+                .all(|h| text.is_char_boundary(h.start) && text.is_char_boundary(h.end))
+        );
+        assert_eq!(
+            &text[found[0].start..found[0].end],
+            "https://example.com/路径"
+        );
     }
 }

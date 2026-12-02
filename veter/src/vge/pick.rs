@@ -30,6 +30,8 @@ use femtovg::Transform2D;
 use veter_host::vge::state::{Element, VgeState};
 use vge_protocol::command::DrawCmd;
 
+use crate::hints::HintKind;
+
 /// An axis-aligned rectangle in some pixel space. Kept local to this
 /// module rather than borrowed from femtovg (whose `Rect` isn't
 /// re-exported) so the pick geometry has one definition.
@@ -237,6 +239,44 @@ pub enum VgeSelKind {
     Image,
 }
 
+/// One hint mode span inside a `DrawText` run.
+///
+/// Hint mode's labels are many and independent, unlike the single
+/// [`VgeSelection`], so they travel as a list through the render walk.
+/// The command is addressed the same way a selection is; `start`/`end`
+/// are byte offsets into the run's text.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VgeHintMark {
+    /// Portal path from the host root down to the scope the command was
+    /// drawn in. Empty = the host scope.
+    pub path: Vec<String>,
+    pub on_alt: bool,
+    pub creation_seq: u64,
+    pub cmd_index: u32,
+    pub start: usize,
+    pub end: usize,
+    pub kind: HintKind,
+}
+
+impl VgeHintMark {
+    /// Does this mark live in the command identified by these
+    /// coordinates? The render walk asks this of each painted command,
+    /// the same way [`VgeSelection::targets`] decides which run carries
+    /// the selection highlight.
+    pub fn targets(
+        &self,
+        path: &[String],
+        on_alt: bool,
+        creation_seq: u64,
+        cmd_index: u32,
+    ) -> bool {
+        self.on_alt == on_alt
+            && self.creation_seq == creation_seq
+            && self.cmd_index == cmd_index
+            && self.path == path
+    }
+}
+
 /// The user's selection inside VGE content — at most one, of one kind,
 /// in one draw command.
 ///
@@ -257,6 +297,12 @@ pub struct VgeSelection {
     pub creation_seq: u64,
     pub cmd_index: u32,
     pub kind: VgeSelKind,
+    /// What hint mode recognised the selected text as, when this
+    /// selection came from a hint label; `None` for a pointer
+    /// selection. It travels with the selection for the same reason
+    /// `Selection::hint_kind` does: the command that runs next reads it,
+    /// and a side field could outlive the selection it described.
+    pub hint_kind: Option<HintKind>,
 }
 
 impl VgeSelection {
@@ -408,6 +454,43 @@ impl PickList {
         self.paths.get(path_id as usize).map_or(&[], |p| p.as_slice())
     }
 
+    /// Where an interned scope's cell (0, 0) sits in device pixels, if
+    /// this frame painted that scope. This is what turns a hint's device
+    /// anchor into a cell position in the leaf's own space.
+    pub fn path_origin(&self, path: &[String]) -> Option<(f32, f32)> {
+        let id = self.paths.iter().position(|p| p == path)?;
+        self.path_origins.get(id).copied()
+    }
+
+    /// Every item recorded under `path` this frame, in paint order.
+    pub fn items_in_path<'a>(
+        &'a self,
+        path: &'a [String],
+    ) -> impl Iterator<Item = &'a PickItem> + 'a {
+        self.items
+            .iter()
+            .filter(move |item| self.path(item.loc.path_id) == path)
+    }
+
+    /// The text item for one draw command, if this frame painted it.
+    /// Hint labels use this to find a mark's run in the *current*
+    /// frame's index, since a hint is scanned from last frame's.
+    pub fn find_text(
+        &self,
+        path: &[String],
+        on_alt: bool,
+        creation_seq: u64,
+        cmd_index: u32,
+    ) -> Option<&PickItem> {
+        self.items.iter().find(|item| {
+            matches!(item.kind, PickKind::Text { .. })
+                && item.loc.on_alt == on_alt
+                && item.loc.creation_seq == creation_seq
+                && item.loc.cmd_index == cmd_index
+                && self.path(item.loc.path_id) == path
+        })
+    }
+
     pub fn push(&mut self, item: PickItem) {
         if item.local.is_empty() || item.clip.is_empty() {
             return;
@@ -518,6 +601,21 @@ impl PickList {
         }
         None
     }
+}
+
+/// The x offset (from the run's `start_x`) of a byte offset, from the
+/// boundaries a draw measured.
+///
+/// `stops` ascend in both byte and x and are terminated by a
+/// `(text.len(), total_width)` sentinel, so a byte that is not itself a
+/// boundary maps to the next one — the same clamping
+/// [`crate::renderer::TextLayout::x_of_byte`] does.
+pub fn stop_x_for_byte(stops: &[(u32, f32)], byte: usize) -> Option<f32> {
+    let byte = u32::try_from(byte).ok()?;
+    stops
+        .iter()
+        .find(|(off, _)| *off >= byte)
+        .map(|(_, x)| *x)
 }
 
 /// The byte range of the character `rel` device pixels into a run,
@@ -731,6 +829,71 @@ mod tests {
         assert_eq!(b.text, Some((3, 4)));
     }
 
+    fn hint_mark(seq: u64, start: usize, end: usize) -> VgeHintMark {
+        VgeHintMark {
+            path: vec!["pane1".to_string()],
+            on_alt: false,
+            creation_seq: seq,
+            cmd_index: 0,
+            start,
+            end,
+            kind: HintKind::Url,
+        }
+    }
+
+    #[test]
+    fn hint_marks_target_one_command_in_one_scope() {
+        let mark = hint_mark(4, 2, 7);
+        let pane = ["pane1".to_string()];
+        assert!(mark.targets(&pane, false, 4, 0));
+        // Wrong screen, element, command index or scope: no match.
+        assert!(!mark.targets(&pane, true, 4, 0));
+        assert!(!mark.targets(&pane, false, 5, 0));
+        assert!(!mark.targets(&pane, false, 4, 1));
+        assert!(!mark.targets(&[], false, 4, 0));
+        assert!(!mark.targets(&["pane2".to_string()], false, 4, 0));
+    }
+
+    #[test]
+    fn text_items_can_be_found_by_path_and_command() {
+        let mut list = PickList::new();
+        let r = PickRect::new(0.0, 0.0, 10.0, 10.0);
+        let pane = list.intern_path(&["pane1".to_string()], (100.0, 20.0));
+        let mut host_text = item(r, Transform2D::identity(), PickRect::UNBOUNDED, 4);
+        host_text.kind = PickKind::Text {
+            byte_len: 3,
+            scale: 1.0,
+            stops: list.intern_stops(&[(0, 0.0), (3, 10.0)]),
+        };
+        let mut pane_text = host_text;
+        pane_text.loc.path_id = pane;
+        list.push(host_text);
+        list.push(pane_text);
+
+        assert_eq!(list.items_in_path(&[]).count(), 1);
+        assert_eq!(list.items_in_path(&["pane1".to_string()]).count(), 1);
+        assert_eq!(list.path_origin(&["pane1".to_string()]), Some((100.0, 20.0)));
+        assert!(list.find_text(&["pane1".to_string()], false, 4, 0).is_some());
+        assert!(list.find_text(&[], false, 4, 0).is_some());
+        // A scope or screen the run was not painted under is a miss.
+        assert!(list.find_text(&["pane2".to_string()], false, 4, 0).is_none());
+        assert!(list.find_text(&[], true, 4, 0).is_none());
+    }
+
+    /// Stops ascend in byte and x; a byte inside a character maps to the
+    /// boundary after it, and anything past the sentinel clamps to None
+    /// rather than pointing off the run.
+    #[test]
+    fn stop_x_maps_bytes_to_the_measured_boundaries() {
+        let stops = [(0u32, 0.0f32), (3, 10.0), (7, 20.0)];
+        assert_eq!(stop_x_for_byte(&stops, 0), Some(0.0));
+        assert_eq!(stop_x_for_byte(&stops, 2), Some(10.0));
+        assert_eq!(stop_x_for_byte(&stops, 3), Some(10.0));
+        assert_eq!(stop_x_for_byte(&stops, 7), Some(20.0));
+        assert_eq!(stop_x_for_byte(&stops, 99), None);
+        assert_eq!(stop_x_for_byte(&[], 0), None);
+    }
+
     #[test]
     fn paths_intern_and_reuse() {
         let mut list = PickList::new();
@@ -757,6 +920,7 @@ mod tests {
                 head,
                 dragging: false,
             },
+            hint_kind: None,
         }
     }
 
@@ -767,6 +931,7 @@ mod tests {
             creation_seq: seq,
             cmd_index: 0,
             kind: VgeSelKind::Image,
+            hint_kind: None,
         }
     }
 
