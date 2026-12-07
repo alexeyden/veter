@@ -11,6 +11,8 @@
 // CursorVisibilityChange, MouseModeChange, RawReply, WorkingDirChange)
 // are appended to the response envelope after the WritePortal Ok frame.
 
+use std::collections::HashSet;
+
 use prt_protocol::apc::{ApcStream, Item, TerminalEvent};
 use prt_protocol::codec::Reader;
 use prt_protocol::command::{
@@ -253,15 +255,6 @@ pub struct PrtEngine {
     /// VGE engine keys its contextual `host.accent` on its own depth.
     /// Empty = host-themed styles disabled.
     host_palette: crate::vge::HostThemePalette,
-    /// Whether the program on the other end of this engine's stream has
-    /// ever sent a PRT envelope. Read by a host that wants to emit an
-    /// *unsolicited* event (`vsd`'s `HostThemeChanged`, §8.13): a
-    /// response answers someone who asked, but an event pushed at a
-    /// client that doesn't speak PRT is typed at it — `ESC _` is
-    /// `insert-last-word` in zsh, so a palette arrives as a command
-    /// line. Nothing is lost by staying quiet: a client that starts
-    /// later probes, and the probe response carries the palette.
-    client_spoke: bool,
     pending_response_bytes: Vec<u8>,
     /// Event frames produced during the *current* command's processing
     /// (e.g. WritePortal callbacks, polled state deltas, DSR replies)
@@ -444,7 +437,6 @@ impl PrtEngine {
             limits,
             depth,
             host_palette,
-            client_spoke: false,
             pending_response_bytes: Vec::new(),
             pending_events: Vec::new(),
             top_of_live_screen: 0,
@@ -534,27 +526,11 @@ impl PrtEngine {
     /// `StyleRef` is resolved at render time against whatever the table
     /// holds.
     ///
-    /// Each level is re-seeded at its own depth, so the contextual
-    /// accent still rotates with nesting, and each level emits
-    /// [`EVT_HOST_THEME_CHANGED`] to whoever is listening there: the
-    /// top-level client for this engine, and each portal's inner
-    /// program for the engines below. That event is for what a
-    /// `StyleRef` cannot express — a client's locally derived shades,
-    /// already baked into commands the host has stored.
+    /// Each level is re-seeded at its own depth so that its contextual
+    /// accent still rotates with nesting.
     pub fn set_host_palette(&mut self, palette: crate::vge::HostThemePalette) {
-        self.host_palette = palette;
-        self.apply_host_palette();
-    }
-
-    /// Re-seed this scope's portals from `self.host_palette` and
-    /// announce the change, recursing into each portal's own engine.
-    fn apply_host_palette(&mut self) {
-        let palette = self.host_palette.clone();
         let depth = self.depth;
-        // Both sets, for the same reason `set_portal_auto_reply` walks
-        // both: a portal suspended on the other screen comes back when
-        // the inner program swaps buffers (§5.4), and it must come back
-        // themed.
+        // Suspended portals must also be themed when their screen returns.
         let sets = [Some(&mut self.state.main), self.state.alt.as_mut()];
         for set in sets.into_iter().flatten() {
             for content in set.contents.values_mut() {
@@ -562,15 +538,50 @@ impl PrtEngine {
                 content.children.set_host_palette(palette.clone());
             }
         }
-        // Only to a client that speaks PRT (see `client_spoke`). veter
-        // seeds its palette at startup, before anything has run on the
-        // pty, so without this every plain shell — `veter -e bash`, or
-        // a non-PRT program in a portal — got the event typed at it.
-        if !self.client_spoke {
-            return;
+        self.host_palette = palette;
+    }
+
+    /// Build the theme notification for this client and any clients it
+    /// can reach through active or suspended portals. Keep these events
+    /// out of the normal reply queue so the attach handler can send them
+    /// once the renderer is ready for the clients' redraws.
+    pub fn host_theme_change(&self) -> Vec<u8> {
+        // An active portal manager consumes unsolicited PRT events.
+        // A status hook or one-off palette probe can run in any pane.
+        let sets = [Some(&self.state.main), self.state.alt.as_ref()];
+        if sets.iter().flatten().all(|set| set.portals.is_empty()) {
+            return Vec::new();
         }
-        if let Some(theme) = palette.to_wire(depth) {
-            self.emit_event(EVT_HOST_THEME_CHANGED, host_theme_changed_body("", &theme));
+        let mut frames = Vec::new();
+        if let Some(theme) = self.host_palette.to_wire(self.depth) {
+            append_frame(
+                &mut frames,
+                EVT_HOST_THEME_CHANGED,
+                0,
+                &host_theme_changed_body("", &theme),
+            );
+        }
+        // A portal suspended on the other screen comes back when its
+        // program swaps buffers (§5.4), and its clients must come back
+        // themed too. Content ids are set-local, so deduplicate views
+        // separately within each set.
+        for set in sets.into_iter().flatten() {
+            let mut sent = HashSet::new();
+            for (id, view) in &set.portals {
+                if sent.insert(view.content)
+                    && let Some(content) = set.content(id)
+                {
+                    let child = content.children.host_theme_change();
+                    if !child.is_empty() {
+                        append_frame(&mut frames, EVT_RAW_REPLY, 0, &raw_reply_body(id, &child));
+                    }
+                }
+            }
+        }
+        if frames.is_empty() {
+            frames
+        } else {
+            wrap_t2c_envelope(&frames)
         }
     }
 
@@ -782,15 +793,6 @@ impl PrtEngine {
     #[allow(dead_code)] // Phase 6 / introspection
     pub fn depth(&self) -> u32 {
         self.depth
-    }
-
-    /// Whether this engine's client has ever sent it an envelope, and
-    /// so can be expected to consume an unsolicited event rather than
-    /// type it. See [`Self::client_spoke`] — the field's own docs carry
-    /// the reasoning.
-    #[must_use]
-    pub fn client_spoke(&self) -> bool {
-        self.client_spoke
     }
 
     /// Drain queued response bytes (one or more APC envelopes) ready to
@@ -1289,9 +1291,6 @@ impl PrtEngine {
         payload: &[u8],
         hit: Option<&dyn crate::vge::state::HitTester>,
     ) {
-        // Whatever it turns out to say, something on the other end
-        // speaks PRT; see `client_spoke`.
-        self.client_spoke = true;
         let mut frames_buf: Vec<u8> = Vec::new();
 
         let mut r = Reader::new(payload);
@@ -2533,14 +2532,12 @@ mod tests {
             warn: c(1.0, 0.0, 0.0),
         };
         let mut engine = PrtEngine::new();
-        // The client has probed, so it is one.
-        dispatch_one(&mut engine, CMD_PROBE, 1, &[]);
+        dispatch_one(&mut engine, CMD_CREATE_PORTAL, 1, &make_create_body("p", 80, 24));
         engine.set_host_palette(crate::vge::HostThemePalette {
             colors: Some(colors),
             ..rgb_palette()
         });
-        engine.flush_pending_events();
-        let frames = decode_all_response_frames(&engine.take_responses());
+        let frames = decode_all_response_frames(&engine.host_theme_change());
         assert_eq!(event_count(&frames, EVT_HOST_THEME_CHANGED), 1);
 
         let ev = first_event(&frames, EVT_HOST_THEME_CHANGED).unwrap();
@@ -2568,12 +2565,68 @@ mod tests {
     fn a_palette_is_not_announced_to_a_program_that_never_spoke_prt() {
         let mut engine = PrtEngine::new();
         engine.set_host_palette(rgb_palette());
-        engine.flush_pending_events();
-        assert!(engine.take_responses().is_empty(), "a plain shell was sent a PRT event");
+        assert!(engine.host_theme_change().is_empty(), "a plain shell was sent a PRT event");
 
         let parsed = dispatch_one(&mut engine, CMD_PROBE, 1, &[]);
         let (_, accent) = probe_vge_features_and_accent(&parsed.body);
         assert_eq!(accent, Some([255, 0, 0, 255]));
+    }
+
+    #[test]
+    fn theme_events_reach_nested_portal_managers_but_not_one_shot_clients() {
+        let mut engine = PrtEngine::new();
+        dispatch_one(
+            &mut engine, CMD_CREATE_PORTAL, 1, &make_create_body("status", 80, 24),
+        );
+        dispatch_one(&mut engine, CMD_CREATE_PORTAL, 2, &make_create_body("mux", 80, 24));
+        let status = prt_protocol::encode::build_envelope(&[(
+            Command::SetStatus(StatusOp::Remove {
+                key: "test".into(),
+                prefix: false,
+            }),
+            REQ_ID_NO_RESPONSE,
+        )]);
+        let status_pane = engine.state.current_mut().content_mut("status").unwrap();
+        let one_shot = &mut status_pane.children;
+        let _ = one_shot.process_pty_chunk_full(&status);
+        dispatch_one(one_shot, CMD_PROBE, 1, &[]);
+
+        let mux_pane = engine.state.current_mut().content_mut("mux").unwrap();
+        let nested = &mut mux_pane.children;
+        dispatch_one(nested, CMD_CREATE_PORTAL, 1, &make_create_body("leaf", 80, 24));
+        engine.set_host_palette(rgb_palette());
+        let frames = decode_all_response_frames(&engine.host_theme_change());
+        assert_eq!(event_count(&frames, EVT_HOST_THEME_CHANGED), 1);
+        assert_eq!(event_count(&frames, EVT_RAW_REPLY), 1);
+        let raw = first_event(&frames, EVT_RAW_REPLY).unwrap();
+        let mut body = Reader::new(&raw.body);
+        assert_eq!(body.string().unwrap(), "mux");
+        let nested_frames = decode_all_response_frames(body.bytes().unwrap());
+        assert_eq!(event_count(&nested_frames, EVT_HOST_THEME_CHANGED), 1);
+    }
+
+    #[test]
+    fn theme_events_reach_clients_suspended_on_the_other_screen() {
+        let mut engine = PrtEngine::new();
+        dispatch_one(&mut engine, CMD_CREATE_PORTAL, 1, &make_create_body("mux", 80, 24));
+        let mux_pane = engine.state.current_mut().content_mut("mux").unwrap();
+        dispatch_one(
+            &mut mux_pane.children,
+            CMD_CREATE_PORTAL,
+            1,
+            &make_create_body("leaf", 80, 24),
+        );
+        engine.state.enter_alt_screen();
+        engine.set_host_palette(rgb_palette());
+
+        let frames = decode_all_response_frames(&engine.host_theme_change());
+        assert_eq!(event_count(&frames, EVT_HOST_THEME_CHANGED), 1);
+        assert_eq!(event_count(&frames, EVT_RAW_REPLY), 1);
+        let raw = first_event(&frames, EVT_RAW_REPLY).unwrap();
+        let mut body = Reader::new(&raw.body);
+        assert_eq!(body.string().unwrap(), "mux");
+        let nested_frames = decode_all_response_frames(body.bytes().unwrap());
+        assert_eq!(event_count(&nested_frames, EVT_HOST_THEME_CHANGED), 1);
     }
 
     #[test]
@@ -5311,27 +5364,6 @@ mod tests {
     }
 
     // ---- §10 (vft-in-portal): per-portal VFT plumbing ----------------
-
-    /// `client_spoke` is what a host asks before pushing an event
-    /// nobody requested: a program that has never sent an envelope is
-    /// not a PRT client, and one written to anyway *types* it.
-    #[test]
-    fn client_spoke_only_after_the_client_sends_an_envelope() {
-        let mut engine = PrtEngine::new();
-        assert!(!engine.client_spoke());
-
-        // Output from a program that speaks no PRT — text, and someone
-        // else's APC — leaves it false.
-        let _ = engine.process_pty_chunk_full(b"hello\x1b[2J\x1b_VGEx\x1b\\");
-        assert!(!engine.client_spoke(), "a non-PRT program looked like a client");
-
-        let probe = prt_protocol::encode::build_envelope(&[(
-            prt_protocol::command::Command::Probe,
-            1,
-        )]);
-        let _ = engine.process_pty_chunk_full(&probe);
-        assert!(engine.client_spoke());
-    }
 
     #[test]
     fn per_portal_vft_probe_surfaces_as_raw_reply() {

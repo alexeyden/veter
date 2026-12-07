@@ -183,24 +183,13 @@ fn extract_lines(
 /// `None` when it has fallen out of the buffer. A line older than the
 /// scrollback fill clamps to the oldest offset and lands on a negative
 /// row, which is how it reports "gone".
-fn locate_line(
-    top_of_live_screen: i64,
-    fill: usize,
-    rows: u16,
-    line: i64,
-) -> Option<(usize, u16)> {
+fn locate_line(top_of_live_screen: i64, fill: usize, rows: u16, line: i64) -> Option<(usize, u16)> {
     let offset = (top_of_live_screen - line).clamp(0, fill as i64);
     let row = line - (top_of_live_screen - offset);
     (row >= 0 && row < rows as i64).then_some((offset as usize, row as u16))
 }
 
-fn index_row(
-    screen: &vt100::Screen,
-    offset: usize,
-    row: u16,
-    cols: u16,
-    line: i64,
-) -> IndexedRow {
+fn index_row(screen: &vt100::Screen, offset: usize, row: u16, cols: u16, line: i64) -> IndexedRow {
     let wrapped = screen.row_wrapped_at(offset, row);
     let cells = screen.visible_row_cells_at(offset, row);
     let mut text = String::with_capacity(cols as usize);
@@ -209,14 +198,20 @@ fn index_row(
 
     let mut col: u16 = 0;
     while col < cols {
-        let Some(cell) = cells.get(usize::from(col)) else { break };
+        let Some(cell) = cells.get(usize::from(col)) else {
+            break;
+        };
         if cell.is_wide_continuation() {
             // Belongs to the previous wide cell; its bytes were
             // already emitted there.
             col += 1;
             continue;
         }
-        let s: &str = if cell.has_contents() { cell.contents() } else { " " };
+        let s: &str = if cell.has_contents() {
+            cell.contents()
+        } else {
+            " "
+        };
         let start = text.len();
         text.push_str(s);
         for &b in s.as_bytes() {
@@ -240,22 +235,28 @@ fn index_row(
         }
     }
 
-    IndexedRow { line, text, text_lower, byte_to_col, wrapped }
+    IndexedRow {
+        line,
+        text,
+        text_lower,
+        byte_to_col,
+        wrapped,
+    }
 }
 
 /// Search `index` for non-overlapping occurrences of `query`. Empty
 /// query returns no matches. Order is row-by-row, oldest to newest;
 /// within a row, left-to-right.
-pub fn find_matches(
-    index: &TextIndex,
-    query: &str,
-    case_insensitive: bool,
-) -> Vec<MatchSpan> {
+pub fn find_matches(index: &TextIndex, query: &str, case_insensitive: bool) -> Vec<MatchSpan> {
     if query.is_empty() {
         return Vec::new();
     }
     let pattern: Vec<u8> = if case_insensitive {
-        query.as_bytes().iter().map(|b| b.to_ascii_lowercase()).collect()
+        query
+            .as_bytes()
+            .iter()
+            .map(|b| b.to_ascii_lowercase())
+            .collect()
     } else {
         query.as_bytes().to_vec()
     };
@@ -281,8 +282,7 @@ pub fn find_matches(
             // Drop matches landing on mid-UTF-8 bytes — they'd
             // collapse to a zero-width highlight and confuse the
             // user.
-            if !row.text.is_char_boundary(abs) || !row.text.is_char_boundary(end_byte)
-            {
+            if !row.text.is_char_boundary(abs) || !row.text.is_char_boundary(end_byte) {
                 search_start = abs + 1;
                 continue;
             }

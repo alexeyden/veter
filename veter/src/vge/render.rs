@@ -3,15 +3,20 @@
 
 use std::collections::HashMap;
 
-use femtovg::{Canvas, Color as FemtoColor, ImageFlags, ImageSource, LineCap, LineJoin, Paint, Path, Renderer, Transform2D};
+use femtovg::{
+    Canvas, Color as FemtoColor, ImageFlags, ImageSource, LineCap, LineJoin, Paint, Path, Renderer,
+    Transform2D,
+};
 use imgref::ImgRef;
 
 use vge_protocol::command::{Color, ConcreteStyle, DrawCmd, Style};
-use vge_protocol::path::{arc_to_beziers, PathNode, PathSegment};
+use vge_protocol::path::{PathNode, PathSegment, arc_to_beziers};
 
-use super::pick::{PickItem, PickKind, PickLocator, PickRect, VgeHintMark, VgeSelKind, VgeSelection};
-use veter_host::vge::state::{UploadedImage, VgeState};
+use super::pick::{
+    PickItem, PickKind, PickLocator, PickRect, VgeHintMark, VgeSelKind, VgeSelection,
+};
 use crate::renderer::TerminalRenderer;
+use veter_host::vge::state::{UploadedImage, VgeState};
 
 /// Scope a render walk is running in, carried alongside the geometry so
 /// each `DrawText` / `DrawImage` can record where it came from and what
@@ -193,10 +198,7 @@ fn build_path(segments: &[PathSegment], ox: f32, oy: f32, cell_w: f32, cell_h: f
                     rotation,
                     dst,
                 } => {
-                    let p0 = super::codec::Point {
-                        x: cur_x,
-                        y: cur_y,
-                    };
+                    let p0 = super::codec::Point { x: cur_x, y: cur_y };
                     let (dx, dy) = to_px(*dst, ox, oy, cell_w, cell_h);
                     // rx/ry are in cell units along x/y respectively.
                     let rx_px = rx * cell_w;
@@ -373,7 +375,9 @@ fn render_element<T: Renderer>(
         // below, so the clip lands in device space the same way
         // femtovg's does.
         let local = PickRect::normalized(ox, oy, size.x * cell_w, size.y * cell_h);
-        ctx.clip = ctx.clip.intersect(local.transformed_bounds(&canvas.transform()));
+        ctx.clip = ctx
+            .clip
+            .intersect(local.transformed_bounds(&canvas.transform()));
     }
     // Element transform (§9.11). A pure axis-aligned scale + translate
     // (`b == c == 0` — the pan/zoom case) is *folded into the baked
@@ -454,17 +458,24 @@ fn render_element<T: Renderer>(
         };
         let selected = {
             let path = renderer.pick.path(ctx.path_id);
-            let selection = ctx.sel.and_then(|s| {
-                if !s.targets(path, ctx.on_alt, el.creation_seq, cmd_index) {
-                    return None;
+            // A drag can cover many runs; each command is carried by at
+            // most one segment, and an image selection names its own
+            // command.
+            let selection = ctx.sel.and_then(|s| match &s.kind {
+                VgeSelKind::Text { .. } => s
+                    .segment_at(path, ctx.on_alt, el.creation_seq, cmd_index)
+                    .map(|seg| SelectionMark::Text(seg.start, seg.end)),
+                VgeSelKind::Image {
+                    creation_seq,
+                    cmd_index: ic,
+                } if s.on_alt == ctx.on_alt
+                    && &s.path == path
+                    && *creation_seq == el.creation_seq
+                    && *ic == cmd_index =>
+                {
+                    Some(SelectionMark::Image)
                 }
-                match s.kind {
-                    VgeSelKind::Text { .. } => {
-                        let (a, b) = s.text_range()?;
-                        Some(SelectionMark::Text(a, b))
-                    }
-                    VgeSelKind::Image => Some(SelectionMark::Image),
-                }
+                _ => None,
             });
             match selection {
                 Some(SelectionMark::Image) => Some(Selected::Whole),
@@ -604,10 +615,7 @@ fn render_cmd<T: Renderer>(
                 .iter()
                 .copied()
                 .filter(|&(a, b)| {
-                    b > a
-                        && b <= text.len()
-                        && text.is_char_boundary(a)
-                        && text.is_char_boundary(b)
+                    b > a && b <= text.len() && text.is_char_boundary(a) && text.is_char_boundary(b)
                 })
                 .collect();
             let run = renderer.draw_vge_text_selected(
@@ -957,7 +965,7 @@ fn resolved_color(style: &Style, styles: &HashMap<String, ConcreteStyle>) -> Opt
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::vge::pick::stop_x_for_byte;
+    use crate::vge::pick::{VgeSelPoint, VgeSelSeg, stop_x_for_byte};
     use femtovg::renderer::Void;
     use std::cell::Cell;
     use veter_host::vge::state::{Element, UploadedImage};
@@ -1062,14 +1070,23 @@ mod tests {
     }
 
     fn text_selection(seq: u64, anchor: usize, head: usize) -> VgeSelection {
+        let (start, end) = (anchor.min(head), anchor.max(head));
         VgeSelection {
             path: Vec::new(),
             on_alt: false,
-            creation_seq: seq,
-            cmd_index: 0,
             kind: VgeSelKind::Text {
-                anchor,
-                head,
+                anchor: VgeSelPoint {
+                    creation_seq: seq,
+                    cmd_index: 0,
+                    byte: start,
+                },
+                segments: vec![VgeSelSeg {
+                    creation_seq: seq,
+                    cmd_index: 0,
+                    start,
+                    end,
+                    newline_before: false,
+                }],
                 dragging: false,
             },
             hint_kind: None,
@@ -1080,9 +1097,10 @@ mod tests {
         VgeSelection {
             path: Vec::new(),
             on_alt: false,
-            creation_seq: seq,
-            cmd_index: 0,
-            kind: VgeSelKind::Image,
+            kind: VgeSelKind::Image {
+                creation_seq: seq,
+                cmd_index: 0,
+            },
             hint_kind: None,
         }
     }
@@ -1094,9 +1112,10 @@ mod tests {
 
         let mut state = VgeState::new();
         state.shared.images.insert("img".into(), image(4, 4));
-        state
-            .elements_mut()
-            .insert("e".into(), element(vec![draw_image_at(2.0, 3.0, 10.0, 5.0)]));
+        state.elements_mut().insert(
+            "e".into(),
+            element(vec![draw_image_at(2.0, 3.0, 10.0, 5.0)]),
+        );
 
         render(&mut canvas, &mut tr, &state);
 
@@ -1193,7 +1212,13 @@ mod tests {
             end: 23,
             kind: crate::hints::HintKind::Url,
         };
-        render_with(&mut canvas, &mut tr, &state, None, std::slice::from_ref(&mark));
+        render_with(
+            &mut canvas,
+            &mut tr,
+            &state,
+            None,
+            std::slice::from_ref(&mark),
+        );
 
         let item = tr
             .pick
@@ -1378,20 +1403,19 @@ mod tests {
             .insert("e".into(), element(vec![draw_text_at(1.0, 2.0, "hello")]));
 
         render(&mut canvas, &mut tr, &state);
-        let plain = *tr.pick.hit(1.0 * tr.cell_width + 1.0, 2.0 * tr.cell_height + 1.0)
+        let plain = *tr
+            .pick
+            .hit(1.0 * tr.cell_width + 1.0, 2.0 * tr.cell_height + 1.0)
             .expect("the run")
             .item;
 
         // Same frame, now with two of its characters selected. The
         // highlight paints extra geometry; the pickable box must not
         // move, or a second click would land somewhere else.
-        render_with_selection(
-            &mut canvas,
-            &mut tr,
-            &state,
-            Some(&text_selection(7, 1, 3)),
-        );
-        let selected = *tr.pick.hit(1.0 * tr.cell_width + 1.0, 2.0 * tr.cell_height + 1.0)
+        render_with_selection(&mut canvas, &mut tr, &state, Some(&text_selection(7, 1, 3)));
+        let selected = *tr
+            .pick
+            .hit(1.0 * tr.cell_width + 1.0, 2.0 * tr.cell_height + 1.0)
             .expect("the run")
             .item;
 
@@ -1412,12 +1436,87 @@ mod tests {
         // command index this element doesn't have: neither may match.
         for sel in [text_selection(999, 0, 3), {
             let mut s = text_selection(7, 0, 3);
-            s.cmd_index = 4;
+            if let VgeSelKind::Text {
+                anchor, segments, ..
+            } = &mut s.kind
+            {
+                anchor.cmd_index = 4;
+                for seg in segments.iter_mut() {
+                    seg.cmd_index = 4;
+                }
+            }
             s
         }] {
             render_with_selection(&mut canvas, &mut tr, &state, Some(&sel));
             assert_eq!(tr.pick.len(), 1);
         }
+    }
+
+    #[test]
+    fn a_span_across_runs_highlights_each_and_moves_nothing() {
+        let (mut canvas, mut tr) = harness();
+        let mut state = VgeState::new();
+        // Two runs on separate elements — the shape a drag through
+        // wrapped text leaves behind: several segments, one command
+        // each, and nothing about them shares storage.
+        let mut first = element(vec![draw_text_at(0.0, 0.0, "hello")]);
+        first.id = Some("a".into());
+        first.creation_seq = 1;
+        let mut second = element(vec![draw_text_at(3.0, 0.0, "world")]);
+        second.id = Some("b".into());
+        second.creation_seq = 2;
+        state.elements_mut().insert("a".into(), first);
+        state.elements_mut().insert("b".into(), second);
+
+        // The two-segment span a continuous drag through both runs
+        // produces: each command resolves through its own segment, and
+        // neither pickable box moves under the highlight.
+        let sel = VgeSelection {
+            path: Vec::new(),
+            on_alt: false,
+            kind: VgeSelKind::Text {
+                anchor: VgeSelPoint {
+                    creation_seq: 1,
+                    cmd_index: 0,
+                    byte: 1,
+                },
+                segments: vec![
+                    VgeSelSeg {
+                        creation_seq: 1,
+                        cmd_index: 0,
+                        start: 1,
+                        end: 5,
+                        newline_before: false,
+                    },
+                    VgeSelSeg {
+                        creation_seq: 2,
+                        cmd_index: 0,
+                        start: 0,
+                        end: 3,
+                        newline_before: true,
+                    },
+                ],
+                dragging: false,
+            },
+            hint_kind: None,
+        };
+        assert!(sel.segment_at(&[], false, 1, 0).is_some());
+        assert!(sel.segment_at(&[], false, 2, 0).is_some());
+
+        let mut boxes = Vec::new();
+        render_with_selection(&mut canvas, &mut tr, &state, Some(&sel));
+        assert_eq!(tr.pick.len(), 2, "both runs stay indexed");
+        for item in tr.pick.items_in_path(&[]) {
+            boxes.push((item.loc.creation_seq, item.local));
+        }
+        // A plain pass paints the same geometry: the highlight is
+        // extra draws on top, never a moved or resized pick box.
+        let mut plain_boxes = Vec::new();
+        render(&mut canvas, &mut tr, &state);
+        for item in tr.pick.items_in_path(&[]) {
+            plain_boxes.push((item.loc.creation_seq, item.local));
+        }
+        assert_eq!(boxes, plain_boxes);
     }
 
     #[test]
@@ -1480,8 +1579,17 @@ mod tests {
             ]),
         );
 
-        let mut sel = image_selection(7);
-        sel.cmd_index = 0; // points at the *text* command
+        // An image selection pointing at command index 0 — which is the
+        // *text* command here — must still highlight nothing.
+        let sel = VgeSelection {
+            path: Vec::new(),
+            on_alt: false,
+            kind: VgeSelKind::Image {
+                creation_seq: 7,
+                cmd_index: 0,
+            },
+            hint_kind: None,
+        };
         render_with_selection(&mut canvas, &mut tr, &state, Some(&sel));
         assert_eq!(tr.pick.len(), 2, "both drawables still indexed");
     }

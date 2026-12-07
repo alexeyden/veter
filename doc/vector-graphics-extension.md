@@ -1883,9 +1883,21 @@ Consequences worth knowing when writing a client:
   is already reserved for the terminal itself — in the reference
   implementation, holding Shift, which is what suppresses mouse
   reporting there.
-- **Selection is per-run.** A run is the unit: elements float free of
-  the grid and of each other, so there is no defined reading order
-  between two runs, or between a run and the cells beneath one.
+- **Selection can span runs within one scope.** The protocol defines no
+  reading order between two runs — elements float free of the grid and
+  of each other — so a terminal MAY derive it from what the frame
+  painted: cluster text runs into visual line bands from their device
+  geometry, order bands top to bottom and runs left to right within one,
+  and let a drag select the span between two positions in that order.
+  Clients whose rows stack one band apart (a wrapped paragraph, a list)
+  get ordinary document selection for free; clients that lay text out
+  arbitrarily get whatever their geometry implies. Ordering is never
+  derived across portal layers or against the grid beneath, and a host
+  that keeps selection per-run is equally conformant — neither behaviour
+  is wire-visible.
+- **Selection does not compete with the grid.** A VGE selection and a
+  grid selection remain mutually exclusive; which one a drag starts is
+  decided by what is under the pointer at press time.
 - **A selection does not pin anything.** It is anchored to an element
   that can be deleted, re-drawn, evicted from scrollback (§5.2) or
   wiped by a reset (§5.6) at any time; the terminal drops it when that

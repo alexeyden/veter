@@ -9,10 +9,10 @@ use config::{HostAction, SearchAction, SelectionAction};
 use std::io::Read;
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-use femtovg::{renderer::OpenGl, Canvas, Color};
+use femtovg::{Canvas, Color, renderer::OpenGl};
 use glutin::config::ConfigTemplateBuilder;
 use glutin::context::{ContextAttributesBuilder, PossiblyCurrentContext};
 use glutin::display::GetGlDisplay;
@@ -43,7 +43,6 @@ const APP_NAME: &str = "Veter";
 /// plus a command, short enough that a program spewing a kilobyte into
 /// OSC 2 doesn't reach the compositor.
 const MAX_TITLE_CHARS: usize = 256;
-
 
 /// Clean a child-supplied window title: drop control characters (a
 /// title lands in the compositor's UI, not a terminal grid) and clamp
@@ -183,27 +182,17 @@ impl Selection {
     }
 }
 
-/// A VGE text run resolved out of the pick index and live element
-/// state — everything needed to re-shape it, so a pointer position can
-/// be turned into a byte offset, plus the coordinates that identify it
-/// for [`vge::pick::VgeTextSelection`].
-///
-/// There is no `align` field on purpose: `start_x` is the run's already
-/// aligned left edge, so re-laying it out as `Left` at `start_x`
-/// reproduces the shaping that was painted, whatever the original
-/// alignment was.
+/// A VGE text run resolved out of the pick index and validated against
+/// live element state — what a press needs to anchor a selection:
+/// where the run lives, which point under the pointer maps into its
+/// local space, and nothing else. The byte offset comes from the
+/// boundaries the draw itself measured (`PickList::insert_offset`),
+/// not from a second layout pass that could drift from what was
+/// painted.
 struct VgeRunHit {
     path: Vec<String>,
-    on_alt: bool,
-    creation_seq: u64,
-    cmd_index: u32,
-    text: String,
-    font_style: vge::command::FontStyle,
-    /// Composed on-screen scale (§9.11) the run was rasterised at.
-    scale: f32,
-    /// Left edge of the run in its own pre-transform space.
-    start_x: f32,
-    /// Pointer position mapped into that same space.
+    item: vge::pick::PickItem,
+    /// Pointer position mapped into the run's own pre-transform space.
     local_x: f32,
 }
 
@@ -247,9 +236,7 @@ fn resolve_portal_target<'a, CB: vt100::Callbacks>(
         let visible_top = parent_top - parent_scrollback as i64;
         let row_f = match portal.anchor {
             prt::PortalAnchor::Live { origin_y: oy } => oy as f32,
-            prt::PortalAnchor::Scrollback { anchor_line } => {
-                (anchor_line - visible_top) as f32
-            }
+            prt::PortalAnchor::Scrollback { anchor_line } => (anchor_line - visible_top) as f32,
         };
         origin_x += portal.origin_x as f32 * cell_w;
         origin_y += row_f * cell_h;
@@ -465,7 +452,12 @@ fn cell_char_at<CB: vt100::Callbacks>(
     let row = row_in_view as u16;
     let cell = parser.screen().cell(row, col)?;
     if cell.is_wide_continuation() && col > 0 {
-        return parser.screen().cell(row, col - 1)?.contents().chars().next();
+        return parser
+            .screen()
+            .cell(row, col - 1)?
+            .contents()
+            .chars()
+            .next();
     }
     cell.contents().chars().next()
 }
@@ -794,10 +786,7 @@ const BLINK_PERIOD: Duration = Duration::from_millis(500);
 ///
 /// Separate from [`App::request_output_redraw`] so the rule can be
 /// tested without a window.
-fn deferred_frame_deadline(
-    last_frame: Option<Instant>,
-    now: Instant,
-) -> Option<Instant> {
+fn deferred_frame_deadline(last_frame: Option<Instant>, now: Instant) -> Option<Instant> {
     let due = last_frame?.checked_add(FRAME_MIN_INTERVAL)?;
     (due > now).then_some(due)
 }
@@ -1290,8 +1279,9 @@ impl SearchState {
 /// cell immediately after a match) are excluded at assignment time so a
 /// keypress is unambiguous: an active label selects, anything else edits
 /// the query. `n`/`N` are reserved for match navigation and never used.
-const JUMP_LABEL_ALPHABET: &[char] =
-    &['a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l', 'q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p'];
+const JUMP_LABEL_ALPHABET: &[char] = &[
+    'a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l', 'q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p',
+];
 
 /// Label alphabet for hint mode. Hint mode has no query, so no key can
 /// be mistaken for query input: the reservations that shrink
@@ -1308,9 +1298,9 @@ const JUMP_LABEL_ALPHABET: &[char] =
 /// (see `handle_search_key_input`), so Caps Lock keeps working.
 const HINT_LABEL_ALPHABET: &[char] = &[
     'a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l', 'q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p',
-    'z', 'x', 'c', 'v', 'b', 'n', 'm', '1', '2', '3', '4', '5', '6', '7', '8', '9', '0',
-    'A', 'S', 'D', 'F', 'G', 'H', 'J', 'K', 'L', 'Q', 'W', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P',
-    'Z', 'X', 'C', 'V', 'B', 'N', 'M', '+', '/',
+    'z', 'x', 'c', 'v', 'b', 'n', 'm', '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', 'A', 'S',
+    'D', 'F', 'G', 'H', 'J', 'K', 'L', 'Q', 'W', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P', 'Z', 'X',
+    'C', 'V', 'B', 'N', 'M', '+', '/',
 ];
 
 /// The label key `ch` is the shifted form of, if it is one. Labels are
@@ -1518,12 +1508,7 @@ impl ReaderStats {
     }
 
     /// Run a blocking call with its wait attributed as it elapses.
-    fn timed<T>(
-        &self,
-        done: &AtomicU64,
-        since: &AtomicU64,
-        f: impl FnOnce() -> T,
-    ) -> T {
+    fn timed<T>(&self, done: &AtomicU64, since: &AtomicU64, f: impl FnOnce() -> T) -> T {
         let start = self.now();
         since.store(start + 1, Ordering::Relaxed);
         let out = f();
@@ -1641,19 +1626,22 @@ impl FrameTrace {
             // Per-frame and per-pass averages, since the totals are
             // only readable next to the count they came from.
             let per_frame = |d: Duration| {
-                if self.frames == 0 { 0.0 } else { ms(d) / f64::from(self.frames) }
+                if self.frames == 0 {
+                    0.0
+                } else {
+                    ms(d) / f64::from(self.frames)
+                }
             };
             // Reader-thread time is a delta over the window, and the
             // thread does not exist before `resumed`.
-            let (read_ms, send_ms, chunks) =
-                match (self.reader_at_start, reader) {
-                    (Some(a), Some(b)) => (
-                        b.0.saturating_sub(a.0) as f64 / 1e6,
-                        b.1.saturating_sub(a.1) as f64 / 1e6,
-                        b.2.saturating_sub(a.2),
-                    ),
-                    _ => (0.0, 0.0, 0),
-                };
+            let (read_ms, send_ms, chunks) = match (self.reader_at_start, reader) {
+                (Some(a), Some(b)) => (
+                    b.0.saturating_sub(a.0) as f64 / 1e6,
+                    b.1.saturating_sub(a.1) as f64 / 1e6,
+                    b.2.saturating_sub(a.2),
+                ),
+                _ => (0.0, 0.0, 0),
+            };
             eprintln!(
                 "veter: trace {:.2}s: {} frames (render {:.1}ms, swap {:.1}ms each), {} drain passes ({:.1}ms, {:.0} KiB; {} on budget, {} queue-dry), other {:.0}ms, reader {} chunks (read-blocked {:.0}ms, send-blocked {:.0}ms), occluded={}",
                 window.as_secs_f64(),
@@ -1994,14 +1982,7 @@ fn draw_jump_labels<T: femtovg::Renderer, CB: vt100::Callbacks>(
         let top = info.content.children.top_of_live_screen();
         let sb = info.portal.view_offset(info.content);
         let (rows, cols) = info.content.vt.screen().size();
-        (
-            info.origin_x_px,
-            info.origin_y_px,
-            top,
-            sb,
-            rows,
-            cols,
-        )
+        (info.origin_x_px, info.origin_y_px, top, sb, rows, cols)
     };
     let viewport_top = top - scrollback as i64;
 
@@ -2083,12 +2064,9 @@ fn vge_label_cell(
     origin: (f32, f32),
     cell: (f32, f32),
 ) -> Option<(f32, f32)> {
-    let item = tr.pick.find_text(
-        &mark.path,
-        mark.on_alt,
-        mark.creation_seq,
-        mark.cmd_index,
-    )?;
+    let item = tr
+        .pick
+        .find_text(&mark.path, mark.on_alt, mark.creation_seq, mark.cmd_index)?;
     let vge::pick::PickKind::Text { stops, .. } = item.kind else {
         return None;
     };
@@ -2426,10 +2404,7 @@ fn kitty_csi_u(codepoint: u32, mods: ModifiersState) -> Vec<u8> {
 /// Esc is the whole point: as `CSI 27 u` it is a complete sequence, so
 /// nothing downstream has to start a timer to find out whether more is
 /// coming.
-fn encode_kitty_disambiguated(
-    key: &Key,
-    mods: ModifiersState,
-) -> Option<Vec<u8>> {
+fn encode_kitty_disambiguated(key: &Key, mods: ModifiersState) -> Option<Vec<u8>> {
     if matches!(key, Key::Named(NamedKey::Escape)) {
         return Some(kitty_csi_u(27, mods));
     }
@@ -2511,11 +2486,7 @@ fn encode_mouse_report(
 }
 
 impl App {
-    fn new(
-        proxy: EventLoopProxy<()>,
-        config: config::Config,
-        entry_command: pty::Program,
-    ) -> Self {
+    fn new(proxy: EventLoopProxy<()>, config: config::Config, entry_command: pty::Program) -> Self {
         let keys = config.key_bindings();
         let hint_config = config.hint_config();
         let theme = config.theme();
@@ -2591,8 +2562,7 @@ impl App {
     /// Button the pointer is currently over, for the hover highlight.
     fn close_prompt_hover(&self) -> Option<PromptButton> {
         let pos = self.cursor_pos?;
-        self.close_prompt_layout()?
-            .hit(pos.x as f32, pos.y as f32)
+        self.close_prompt_layout()?.hit(pos.x as f32, pos.y as f32)
     }
 
     /// Map a key press to a prompt answer. Only `y` quits; Esc, `n` and
@@ -2620,7 +2590,13 @@ impl App {
     fn focused_leaf_path(&self) -> Vec<String> {
         self.prt
             .as_ref()
-            .map(|p| p.state.focus_chain().iter().map(|s| s.to_string()).collect())
+            .map(|p| {
+                p.state
+                    .focus_chain()
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
@@ -2739,7 +2715,9 @@ impl App {
             return false;
         };
         let viewport_bot = viewport_top + rows as i64;
-        let Some(search) = self.search.as_mut() else { return false };
+        let Some(search) = self.search.as_mut() else {
+            return false;
+        };
         for (i, m) in search.matches.iter().enumerate() {
             if m.line >= viewport_top && m.line < viewport_bot {
                 search.current = i;
@@ -2753,7 +2731,9 @@ impl App {
     /// the viewport. No-op if no search session, no matches, or the
     /// target path no longer resolves.
     fn scroll_to_current_match(&mut self) {
-        let Some(search) = self.search.as_ref() else { return };
+        let Some(search) = self.search.as_ref() else {
+            return;
+        };
         if search.matches.is_empty() {
             return;
         }
@@ -2828,7 +2808,9 @@ impl App {
         if path.is_empty() {
             if let Some(parser) = &mut self.parser {
                 let current = parser.screen().scrollback() as isize;
-                parser.screen_mut().set_scrollback((current + lines).max(0) as usize);
+                parser
+                    .screen_mut()
+                    .set_scrollback((current + lines).max(0) as usize);
             }
             return;
         }
@@ -2849,9 +2831,13 @@ impl App {
     /// history, negative = toward live. No-op when no search session
     /// is active.
     fn search_scroll_by_pages(&mut self, pages: isize) {
-        let Some(search) = self.search.as_ref() else { return };
+        let Some(search) = self.search.as_ref() else {
+            return;
+        };
         let path = search.target_path.clone();
-        let Some((rows, _)) = self.target_size(&path) else { return };
+        let Some((rows, _)) = self.target_size(&path) else {
+            return;
+        };
         self.scroll_target_by_lines(&path, pages * rows as isize);
     }
 
@@ -2859,7 +2845,9 @@ impl App {
     /// Positive = back into history. Used by the wheel handler while
     /// the search bar is open.
     fn search_scroll_by_lines(&mut self, lines: isize) {
-        let Some(search) = self.search.as_ref() else { return };
+        let Some(search) = self.search.as_ref() else {
+            return;
+        };
         let path = search.target_path.clone();
         self.scroll_target_by_lines(&path, lines);
     }
@@ -2872,7 +2860,9 @@ impl App {
     /// repainting chrome on the host grid while the session targets one
     /// of its panes. See [`LeafFingerprint`].
     fn invalidate_search_cache(&mut self) {
-        let Some(search) = self.search.as_ref() else { return };
+        let Some(search) = self.search.as_ref() else {
+            return;
+        };
         let fresh = self.leaf_fingerprint(search.target_path.as_slice());
         let unchanged = match (&fresh, search.cache.as_ref()) {
             (Some(fresh), Some(cache)) => fresh.matches(&cache.content),
@@ -2913,7 +2903,9 @@ impl App {
     /// "make the overlay agree with what is about to be drawn" step
     /// already lives.
     fn sync_search_index_to_viewport(&mut self) {
-        let Some(search) = self.search.as_ref() else { return };
+        let Some(search) = self.search.as_ref() else {
+            return;
+        };
         let Some(CacheScope::Window(window)) = search.cache.as_ref().map(|c| c.scope) else {
             return;
         };
@@ -2948,7 +2940,9 @@ impl App {
         }
         // Produce the match list against an immutable borrow, so hint
         // mode can read `self.hint_config` at the same time.
-        let Some(search) = self.search.as_ref() else { return };
+        let Some(search) = self.search.as_ref() else {
+            return;
+        };
         let (matches, kinds) = match (&search.mode, &search.cache) {
             (_, None) => (Vec::new(), Vec::new()),
             (OverlayMode::Query, Some(idx)) => (
@@ -2962,7 +2956,9 @@ impl App {
                     .unzip()
             }
         };
-        let Some(search) = self.search.as_mut() else { return };
+        let Some(search) = self.search.as_mut() else {
+            return;
+        };
         if let OverlayMode::Hints { kinds: slot } = &mut search.mode {
             *slot = kinds;
         }
@@ -2999,7 +2995,11 @@ impl App {
                     SelectionTarget::Portal(p) => p.clone(),
                 };
                 let cols = self.target_size(&path).map_or(0, |(_, c)| c);
-                let anchor_col = if next_col + 1 < cols { next_col + 1 } else { next_col };
+                let anchor_col = if next_col + 1 < cols {
+                    next_col + 1
+                } else {
+                    next_col
+                };
                 // The whole-line marker rides along while expanding, so
                 // the shortcut past the remaining words stays in view.
                 let line_anchor = self.whole_line_anchor(
@@ -3057,16 +3057,15 @@ impl App {
         if let Some(s) = self.search.as_mut() {
             s.vge_hints.clear();
         }
-        let has_matches = self
-            .search
-            .as_ref()
-            .is_some_and(|s| !s.matches.is_empty());
+        let has_matches = self.search.as_ref().is_some_and(|s| !s.matches.is_empty());
         if !has_matches {
             clear(self);
             return;
         }
         let assigned = {
-            let Some(search) = self.search.as_ref() else { return };
+            let Some(search) = self.search.as_ref() else {
+                return;
+            };
             // line -> cache row, for O(1) exclusion-char lookup.
             let mut line_row: std::collections::HashMap<i64, usize> =
                 std::collections::HashMap::new();
@@ -3075,8 +3074,7 @@ impl App {
                     line_row.insert(r.line, i);
                 }
             }
-            let mut excluded: std::collections::HashSet<char> =
-                std::collections::HashSet::new();
+            let mut excluded: std::collections::HashSet<char> = std::collections::HashSet::new();
             let mut visible: Vec<usize> = Vec::new();
             for (idx, m) in search.matches.iter().enumerate() {
                 // Build the exclusion set from *every* match in the buffer,
@@ -3113,9 +3111,7 @@ impl App {
             let matches = &search.matches;
             assign_jump_labels(&visible, &excluded, JUMP_LABEL_ALPHABET, |idx| {
                 let m = matches[idx];
-                previous
-                    .get(&LabelKey::Grid(m.line, m.col_start))
-                    .copied()
+                previous.get(&LabelKey::Grid(m.line, m.col_start)).copied()
             })
         };
 
@@ -3133,7 +3129,10 @@ impl App {
         // paragraph don't each get one.
         let mut lines_marked: std::collections::HashSet<i64> = std::collections::HashSet::new();
         for (idx, ch) in assigned {
-            let Some(m) = self.search.as_ref().and_then(|s| s.matches.get(idx).copied())
+            let Some(m) = self
+                .search
+                .as_ref()
+                .and_then(|s| s.matches.get(idx).copied())
             else {
                 continue;
             };
@@ -3203,8 +3202,7 @@ impl App {
         // and "washed" the same set.
         hits.retain(|hit| {
             let (x, y) = hit.anchor;
-            (origin_x..origin_x + leaf_w).contains(&x)
-                && (origin_y..origin_y + leaf_h).contains(&y)
+            (origin_x..origin_x + leaf_w).contains(&x) && (origin_y..origin_y + leaf_h).contains(&y)
         });
         if let Some(s) = self.search.as_mut() {
             s.vge_hints = hits.iter().map(|h| h.mark.clone()).collect();
@@ -3212,7 +3210,9 @@ impl App {
 
         let mut cands: Vec<Cand> = Vec::new();
         {
-            let Some(search) = self.search.as_ref() else { return };
+            let Some(search) = self.search.as_ref() else {
+                return;
+            };
             for (idx, m) in search.matches.iter().enumerate() {
                 // The label lands on `end_line`, so that row decides
                 // whether the hint is on screen — a hint whose start is
@@ -3367,11 +3367,7 @@ impl App {
     /// the kitty keyboard flags for Esc. Input never crosses PRT, so
     /// the bytes go straight to that program's pty and have to be in
     /// its dialect; a multiplexer in between only forwards them.
-    fn with_focused_screen<T>(
-        &self,
-        read: impl Fn(&vt100::Screen) -> T,
-        absent: T,
-    ) -> T {
+    fn with_focused_screen<T>(&self, read: impl Fn(&vt100::Screen) -> T, absent: T) -> T {
         if let Some(prt) = self.prt.as_ref()
             && let Some(content) = prt.state.focused_content()
         {
@@ -3423,10 +3419,11 @@ impl App {
                 }
             }
             if let Some(pty) = &self.pty {
-                pty.resize(rows, cols, (
-                    tr.cell_width.round() as u16,
-                    tr.cell_height.round() as u16,
-                ));
+                pty.resize(
+                    rows,
+                    cols,
+                    (tr.cell_width.round() as u16, tr.cell_height.round() as u16),
+                );
             }
         }
         if let Some(w) = &self.window {
@@ -3444,10 +3441,7 @@ impl App {
             return;
         };
         tr.set_font_size(self.font_px * scale);
-        let cell_px = (
-            tr.cell_width.round() as u16,
-            tr.cell_height.round() as u16,
-        );
+        let cell_px = (tr.cell_width.round() as u16, tr.cell_height.round() as u16);
         if let Some(vge) = &mut self.vge {
             vge.set_dimensions(cell_px, scale);
         }
@@ -3467,9 +3461,11 @@ impl App {
     }
 
     fn hit_test_target(&self, pos: winit::dpi::PhysicalPosition<f64>) -> SelectionTarget {
-        let (Some(prt), Some(parser), Some(tr)) =
-            (self.prt.as_ref(), self.parser.as_ref(), self.term_renderer.as_ref())
-        else {
+        let (Some(prt), Some(parser), Some(tr)) = (
+            self.prt.as_ref(),
+            self.parser.as_ref(),
+            self.term_renderer.as_ref(),
+        ) else {
             return SelectionTarget::Host;
         };
         let cell_w = tr.cell_width;
@@ -3485,13 +3481,7 @@ impl App {
         let mut current_set = prt.state.current();
 
         loop {
-            let mut best: Option<(
-                &prt::Portal,
-                &prt::PortalContent,
-                f32,
-                f32,
-                (i32, u64),
-            )> = None;
+            let mut best: Option<(&prt::Portal, &prt::PortalContent, f32, f32, (i32, u64))> = None;
             for portal in current_set.portals.values() {
                 if !portal.is_visible {
                     continue;
@@ -3554,51 +3544,33 @@ impl App {
         last.map(|c| &c.vge.state)
     }
 
-    /// Turn a pick item into a re-shapeable run. Shared by the press
-    /// path (topmost run under the pointer) and the drag path (the run
-    /// the selection is already anchored to).
-    fn vge_run_from_item(
-        &self,
-        item: &vge::pick::PickItem,
-        path: Vec<String>,
-        local_x: f32,
-    ) -> Option<VgeRunHit> {
-        let vge::pick::PickKind::Text { scale, .. } = item.kind else {
-            return None;
-        };
+    /// The topmost VGE text run under a pointer position, if any. VGE
+    /// paints above the text grid, so this gets first refusal on a
+    /// click that would otherwise start a grid selection. Validated
+    /// against live element state, so a run rewritten between its draw
+    /// and this press is not selected as what it used to be.
+    fn vge_run_at(&self, pos: winit::dpi::PhysicalPosition<f64>) -> Option<VgeRunHit> {
+        let tr = self.term_renderer.as_ref()?;
+        let hit = tr.pick.hit_matching(pos.x as f32, pos.y as f32, |i| {
+            matches!(i.kind, vge::pick::PickKind::Text { .. })
+        })?;
+        let path = tr.pick.path(hit.item.loc.path_id).to_vec();
         let state = self.vge_state_for_path(&path)?;
-        let vge::command::DrawCmd::DrawText {
-            text, font_style, ..
-        } = item.resolve(state)?
-        else {
-            return None;
-        };
+        hit.item.resolve(state)?;
         Some(VgeRunHit {
             path,
-            on_alt: item.loc.on_alt,
-            creation_seq: item.loc.creation_seq,
-            cmd_index: item.loc.cmd_index,
-            text: text.clone(),
-            font_style: *font_style,
-            scale,
-            start_x: item.local.x,
-            local_x,
+            item: *hit.item,
+            local_x: hit.local_x,
         })
     }
 
-    /// The topmost VGE text run under a pointer position, if any. VGE
-    /// paints above the text grid, so this gets first refusal on a
-    /// click that would otherwise start a grid selection.
-    fn vge_run_at(&self, pos: winit::dpi::PhysicalPosition<f64>) -> Option<VgeRunHit> {
+    /// The byte offset in a pressed run that the pointer position maps
+    /// to — from the boundaries the draw itself measured, not from a
+    /// re-shape that could drift from what was painted.
+    fn vge_press_offset(&self, run: &VgeRunHit) -> Option<usize> {
         let tr = self.term_renderer.as_ref()?;
-        let hit = tr
-            .pick
-            .hit_matching(pos.x as f32, pos.y as f32, |i| {
-                matches!(i.kind, vge::pick::PickKind::Text { .. })
-            })?;
-        let path = tr.pick.path(hit.item.loc.path_id).to_vec();
-        let (item, local_x) = (*hit.item, hit.local_x);
-        self.vge_run_from_item(&item, path, local_x)
+        tr.pick
+            .insert_offset(&run.item, run.local_x - run.item.local.x)
     }
 
     /// The topmost VGE image under a pointer position, as a selection
@@ -3617,56 +3589,67 @@ impl App {
         Some(vge::pick::VgeSelection {
             path: tr.pick.path(hit.item.loc.path_id).to_vec(),
             on_alt: hit.item.loc.on_alt,
-            creation_seq: hit.item.loc.creation_seq,
-            cmd_index: hit.item.loc.cmd_index,
-            kind: vge::pick::VgeSelKind::Image,
+            kind: vge::pick::VgeSelKind::Image {
+                creation_seq: hit.item.loc.creation_seq,
+                cmd_index: hit.item.loc.cmd_index,
+            },
             hint_kind: None,
         })
     }
 
-    /// Re-locate the run an active VGE selection is anchored to in the
-    /// current frame's index, with the pointer mapped into its space.
-    /// The run may have scrolled or been re-laid-out since the drag
-    /// started, so its geometry is looked up fresh rather than cached;
-    /// the clip is ignored so a drag that wanders off the run still
-    /// moves the head, like a grid drag past the viewport edge.
-    fn vge_run_for_selection(&self) -> Option<VgeRunHit> {
-        let pos = self.cursor_pos?;
-        let sel = self.vge_selection.as_ref()?;
-        let tr = self.term_renderer.as_ref()?;
-        let item = *tr.pick.find(sel)?;
-        let path = tr.pick.path(item.loc.path_id).to_vec();
-        let (local_x, _) = item.local_point_unclipped(pos.x as f32, pos.y as f32)?;
-        self.vge_run_from_item(&item, path, local_x)
+    /// Rebuild the coverage of an in-progress VGE drag from the pointer,
+    /// against this frame's pick index. The anchor never moves; when its
+    /// run stops being painted — re-laid out, scrolled away — the old
+    /// coverage is kept and live-state validation eventually retires the
+    /// selection, so a transient miss never blanks a running drag.
+    fn update_vge_selection_head(&mut self) {
+        let Some(pos) = self.cursor_pos else {
+            return;
+        };
+        let (path, on_alt, anchor) = match self.vge_selection.as_ref() {
+            Some(s) => match &s.kind {
+                vge::pick::VgeSelKind::Text { anchor, .. } => (s.path.clone(), s.on_alt, *anchor),
+                vge::pick::VgeSelKind::Image { .. } => return,
+            },
+            None => return,
+        };
+        let Some(tr) = self.term_renderer.as_ref() else {
+            return;
+        };
+        if let Some(segments) = tr.pick.extend_text_selection(
+            &path,
+            on_alt,
+            anchor.creation_seq,
+            anchor.cmd_index,
+            anchor.byte,
+            pos.x as f32,
+            pos.y as f32,
+        ) && let Some(vge::pick::VgeSelKind::Text { segments: s, .. }) =
+            self.vge_selection.as_mut().map(|sel| &mut sel.kind)
+        {
+            *s = segments;
+        }
     }
 
-    /// The byte offset in `run` its pointer position maps to.
-    fn vge_offset_in_run(&mut self, run: &VgeRunHit) -> Option<usize> {
-        let tr = self.term_renderer.as_mut()?;
-        let layout = tr.layout_vge_text(
-            &run.text,
-            run.start_x,
-            vge::command::Align::Left,
-            run.font_style,
-            run.scale,
-        );
-        Some(layout.byte_offset_at(run.local_x))
-    }
-
-    /// Begin a character-range selection in `run` at the pointer.
+    /// Begin a character-range selection in `run` at the pointer. A
+    /// press that never drags stays zero-width until motion arrives —
+    /// coverage is rebuilt by [`Self::update_vge_selection_head`] on
+    /// every move while the button is down.
     fn start_vge_selection(&mut self, run: &VgeRunHit) {
-        let Some(offset) = self.vge_offset_in_run(run) else {
+        let Some(offset) = self.vge_press_offset(run) else {
             return;
         };
         self.selection = None;
         self.vge_selection = Some(vge::pick::VgeSelection {
             path: run.path.clone(),
-            on_alt: run.on_alt,
-            creation_seq: run.creation_seq,
-            cmd_index: run.cmd_index,
+            on_alt: run.item.loc.on_alt,
             kind: vge::pick::VgeSelKind::Text {
-                anchor: offset,
-                head: offset,
+                anchor: vge::pick::VgeSelPoint {
+                    creation_seq: run.item.loc.creation_seq,
+                    cmd_index: run.item.loc.cmd_index,
+                    byte: offset,
+                },
+                segments: Vec::new(),
                 dragging: true,
             },
             hint_kind: None,
@@ -3679,71 +3662,85 @@ impl App {
     /// splitting it into words the way the grid does would mostly get
     /// in the way.
     fn select_whole_vge_run(&mut self, run: &VgeRunHit) {
+        let byte_len = match run.item.kind {
+            vge::pick::PickKind::Text { byte_len, .. } => byte_len as usize,
+            vge::pick::PickKind::Image => return,
+        };
         self.selection = None;
         self.vge_selection = Some(vge::pick::VgeSelection {
             path: run.path.clone(),
-            on_alt: run.on_alt,
-            creation_seq: run.creation_seq,
-            cmd_index: run.cmd_index,
+            on_alt: run.item.loc.on_alt,
             kind: vge::pick::VgeSelKind::Text {
-                anchor: 0,
-                head: run.text.len(),
+                anchor: vge::pick::VgeSelPoint {
+                    creation_seq: run.item.loc.creation_seq,
+                    cmd_index: run.item.loc.cmd_index,
+                    byte: 0,
+                },
+                segments: vec![vge::pick::VgeSelSeg {
+                    creation_seq: run.item.loc.creation_seq,
+                    cmd_index: run.item.loc.cmd_index,
+                    start: 0,
+                    end: byte_len,
+                    newline_before: false,
+                }],
                 dragging: false,
             },
             hint_kind: None,
         });
     }
 
-    /// Track the pointer with the head of an in-progress VGE drag.
-    fn update_vge_selection_head(&mut self) {
-        let Some(run) = self.vge_run_for_selection() else {
-            return;
-        };
-        let Some(offset) = self.vge_offset_in_run(&run) else {
-            return;
-        };
-        if let Some(vge::pick::VgeSelKind::Text { head, dragging: true, .. }) =
-            self.vge_selection.as_mut().map(|s| &mut s.kind)
-        {
-            *head = offset;
-        }
-    }
-
-    /// The full text of the run the VGE selection points at, or `None`
-    /// once that run has gone: element deleted, evicted from scrollback
-    /// (§5.2), wiped by an erase (§5.7), the screen swapped, or the
-    /// command replaced by something that isn't text. Also `None` if
-    /// the run was rewritten (`UpdateText`, §6.4) such that the stored
-    /// offsets no longer land on character boundaries.
-    fn vge_selection_run(&self) -> Option<&str> {
-        let sel = self.vge_selection.as_ref()?;
+    /// One segment's selected slice, validated against live state — or
+    /// `None` once its run has gone: element deleted, evicted from
+    /// scrollback (§5.2), wiped by an erase (§5.7), the screen swapped,
+    /// the command replaced by something that isn't text, or the run
+    /// rewritten (`UpdateText`, §6.4) such that the stored offsets no
+    /// longer land on character boundaries.
+    fn vge_segment_slice(
+        &self,
+        sel: &vge::pick::VgeSelection,
+        seg: &vge::pick::VgeSelSeg,
+    ) -> Option<&str> {
         let state = self.vge_state_for_path(&sel.path)?;
         if state.on_alt() != sel.on_alt {
             return None;
         }
-        let el = vge::pick::element_by_seq(state, sel.creation_seq)?;
-        let vge::command::DrawCmd::DrawText { text, .. } =
-            el.commands.get(sel.cmd_index as usize)?
-        else {
-            return None;
+        let el = vge::pick::element_by_seq(state, seg.creation_seq)?;
+        let text = match el.commands.get(seg.cmd_index as usize)? {
+            vge::command::DrawCmd::DrawText { text, .. } => text.as_str(),
+            _ => return None,
         };
-        let (start, end) = sel.text_range()?;
-        if end > text.len() || !text.is_char_boundary(start) || !text.is_char_boundary(end) {
+        if seg.end > text.len()
+            || !text.is_char_boundary(seg.start)
+            || !text.is_char_boundary(seg.end)
+        {
             return None;
         }
-        Some(text.as_str())
+        Some(&text[seg.start..seg.end])
     }
 
-    /// The selected slice of that run. `None` for a zero-width
-    /// selection — a drag that hasn't moved yet — which is live but
-    /// has nothing to copy.
+    /// The selected text across every covered run, in reading order:
+    /// runs that share a visual line concatenate, runs on different
+    /// lines get a `\n` (the flag coverage marked when the drag passed
+    /// between them). A selection where any segment no longer resolves
+    /// yields nothing — a document that reflowed mid-drag is not worth
+    /// copying half of.
     fn extract_vge_selection_text(&self) -> Option<String> {
         let sel = self.vge_selection.as_ref()?;
         if sel.is_empty() {
             return None;
         }
-        let (start, end) = sel.text_range()?;
-        Some(self.vge_selection_run()?[start..end].to_string())
+        let mut out = String::new();
+        for seg in sel.segments() {
+            let piece = self.vge_segment_slice(sel, seg)?;
+            if piece.is_empty() {
+                continue;
+            }
+            if !out.is_empty() && seg.newline_before {
+                out.push('\n');
+            }
+            out.push_str(piece);
+        }
+        Some(out)
     }
 
     /// The selected image's pixels, as straight-alpha RGBA8 ready for
@@ -3752,19 +3749,23 @@ impl App {
     /// the whole uploaded atlas behind it.
     fn extract_vge_selection_image(&self) -> Option<(u32, u32, Vec<u8>)> {
         let sel = self.vge_selection.as_ref()?;
-        if !sel.is_image() {
-            return None;
-        }
+        let (creation_seq, cmd_index) = match &sel.kind {
+            vge::pick::VgeSelKind::Image {
+                creation_seq,
+                cmd_index,
+            } => (*creation_seq, *cmd_index),
+            vge::pick::VgeSelKind::Text { .. } => return None,
+        };
         let state = self.vge_state_for_path(&sel.path)?;
         if state.on_alt() != sel.on_alt {
             return None;
         }
-        let el = vge::pick::element_by_seq(state, sel.creation_seq)?;
+        let el = vge::pick::element_by_seq(state, creation_seq)?;
         let vge::command::DrawCmd::DrawImage {
             image_id,
             source_rect,
             ..
-        } = el.commands.get(sel.cmd_index as usize)?
+        } = el.commands.get(cmd_index as usize)?
         else {
             return None;
         };
@@ -3807,14 +3808,16 @@ impl App {
     }
 
     /// Is the VGE selection still anchored to something that exists?
-    /// Kind-aware: a text selection needs a live run whose offsets
-    /// still land on character boundaries, an image selection needs a
-    /// live `DrawImage`.
+    /// Kind-aware: a text selection needs every covered run live, with
+    /// its offsets still landing on character boundaries — one dead run
+    /// retires the whole span, since a document that reflowed halfway
+    /// through is not worth keeping; an image selection needs its
+    /// `DrawImage`.
     fn vge_selection_is_live(&self) -> bool {
         match self.vge_selection.as_ref() {
             None => true,
             Some(s) if s.is_image() => self.extract_vge_selection_image().is_some(),
-            Some(_) => self.vge_selection_run().is_some(),
+            Some(s) => s.text_is_live(|seg| self.vge_segment_slice(s, seg).is_some()),
         }
     }
 
@@ -3854,8 +3857,7 @@ impl App {
                 Some((viewport_top + row as i64, col))
             }
             SelectionTarget::Portal(path) => {
-                let info =
-                    resolve_portal_target(prt, parser, cell_w as f32, cell_h as f32, path)?;
+                let info = resolve_portal_target(prt, parser, cell_w as f32, cell_h as f32, path)?;
                 let portal = info.portal;
                 let content = info.content;
                 let local_x = pos.x - info.origin_x_px as f64;
@@ -3885,7 +3887,9 @@ impl App {
             Some(s) if s.dragging => s.target.clone(),
             _ => return,
         };
-        let Some((line, col)) = self.cursor_to_abs(pos, &target) else { return };
+        let Some((line, col)) = self.cursor_to_abs(pos, &target) else {
+            return;
+        };
         if let Some(s) = &mut self.selection
             && s.dragging
         {
@@ -3971,7 +3975,9 @@ impl App {
             let n = (v / cell).floor();
             // Sub-cell offset, rescaled from the true cell width to the
             // advertised pitch and kept strictly inside the cell.
-            let frac = (((v - n * cell) / cell) * pitch).floor().clamp(0.0, pitch - 1.0);
+            let frac = (((v - n * cell) / cell) * pitch)
+                .floor()
+                .clamp(0.0, pitch - 1.0);
             (n as u32 + 1, (n * pitch + frac) as u32 + 1)
         };
         let (col, px) = axis(x, tr.cell_width);
@@ -4109,11 +4115,7 @@ impl App {
     /// End of the next whitespace token after `from` on `target`, for
     /// incremental selection expansion. Same host/portal dispatch as
     /// [`Self::find_word_range`]; see [`next_word_end_in_parser`].
-    fn next_word_end(
-        &mut self,
-        target: &SelectionTarget,
-        from: (i64, u16),
-    ) -> Option<(i64, u16)> {
+    fn next_word_end(&mut self, target: &SelectionTarget, from: (i64, u16)) -> Option<(i64, u16)> {
         match target {
             SelectionTarget::Host => {
                 let parser = self.parser.as_mut()?;
@@ -4214,7 +4216,9 @@ impl App {
     /// [`Self::select_word_at_match`] — `a` takes the word and then
     /// grows a word at a time, `A` takes the line in one go.
     fn select_line_at_match(&mut self, m: search::MatchSpan) {
-        let Some(target) = self.search_target() else { return };
+        let Some(target) = self.search_target() else {
+            return;
+        };
         if !self.select_whole_line(&target, m.line) {
             // Nothing but whitespace on that line — close the overlay
             // rather than leave it up with no selection, matching what
@@ -4250,7 +4254,9 @@ impl App {
     /// the match doesn't sit on a word (a whitespace query), nothing is
     /// selected and the overlay just closes, as before.
     fn select_word_at_match(&mut self, m: search::MatchSpan, ch: char) {
-        let Some(target) = self.search_target() else { return };
+        let Some(target) = self.search_target() else {
+            return;
+        };
         let Some(((s_line, s_col), (e_line, e_col))) =
             self.find_word_range(&target, m.line, m.col_start)
         else {
@@ -4306,7 +4312,9 @@ impl App {
     fn select_hint(&mut self, label: JumpLabel) {
         match label.target {
             JumpTarget::Grid { span: m, .. } => {
-                let Some(target) = self.search_target() else { return };
+                let Some(target) = self.search_target() else {
+                    return;
+                };
                 self.vge_selection = None;
                 self.selection = Some(Selection {
                     target,
@@ -4323,17 +4331,26 @@ impl App {
             }
             JumpTarget::Vge(mark) => {
                 // A VGE hint selects a byte range of one run through the
-                // same `VgeSelection` a pointer drag builds, so copying,
-                // selection commands and invalidation all work unchanged.
+                // same `VgeSelection` a pointer drag builds — as a
+                // single-segment span — so copying, selection commands
+                // and invalidation all work unchanged.
                 self.selection = None;
                 self.vge_selection = Some(vge::pick::VgeSelection {
                     path: mark.path,
                     on_alt: mark.on_alt,
-                    creation_seq: mark.creation_seq,
-                    cmd_index: mark.cmd_index,
                     kind: vge::pick::VgeSelKind::Text {
-                        anchor: mark.start,
-                        head: mark.end,
+                        anchor: vge::pick::VgeSelPoint {
+                            creation_seq: mark.creation_seq,
+                            cmd_index: mark.cmd_index,
+                            byte: mark.start,
+                        },
+                        segments: vec![vge::pick::VgeSelSeg {
+                            creation_seq: mark.creation_seq,
+                            cmd_index: mark.cmd_index,
+                            start: mark.start,
+                            end: mark.end,
+                            newline_before: false,
+                        }],
                         dragging: false,
                     },
                     hint_kind: label.kind,
@@ -4388,9 +4405,7 @@ impl App {
         // explicit copy: PRIMARY is a text convention, and the
         // `primary_only` path is drag-completion, which never produces
         // an image selection anyway.
-        if !primary_only
-            && let Some((w, h, rgba)) = self.extract_vge_selection_image()
-        {
+        if !primary_only && let Some((w, h, rgba)) = self.extract_vge_selection_image() {
             self.clipboard.set_image(w, h, &rgba);
             return;
         }
@@ -4443,8 +4458,7 @@ impl App {
             SelectionTarget::Portal(path) => {
                 let prt = self.prt.as_ref()?;
                 let parser = self.parser.as_ref()?;
-                let info =
-                    resolve_portal_target(prt, parser, tr.cell_width, tr.cell_height, path)?;
+                let info = resolve_portal_target(prt, parser, tr.cell_width, tr.cell_height, path)?;
                 let oy = info.origin_y_px as f64;
                 let h = info.content.size_h as f64 * tr.cell_height as f64;
                 if pos.y < oy {
@@ -4612,8 +4626,9 @@ impl App {
         // selection, like copy.
         if self.selection_fresh
             && self.has_selection()
-            && let Some(action) =
-                self.keys.resolve_selection_action(&event.logical_key, &self.modifiers)
+            && let Some(action) = self
+                .keys
+                .resolve_selection_action(&event.logical_key, &self.modifiers)
         {
             let kind = self
                 .selection
@@ -4746,8 +4761,7 @@ impl App {
         // covers; everything it returns `None` for falls through to
         // them unchanged.
         if self.focused_keyboard_flags() & KITTY_KBD_DISAMBIGUATE != 0
-            && let Some(bytes) =
-                encode_kitty_disambiguated(&event.logical_key, self.modifiers)
+            && let Some(bytes) = encode_kitty_disambiguated(&event.logical_key, self.modifiers)
         {
             trace_keyboard_send(&bytes);
             let _ = pty.write_all(&bytes);
@@ -4795,8 +4809,7 @@ impl App {
         // unless a portal owns focus, in which case it's that portal's
         // vt — that's how a vmux child keeps its inner DECCKM separate
         // from the host's.
-        let app_cursor =
-            self.with_focused_screen(vt100::Screen::application_cursor, false);
+        let app_cursor = self.with_focused_screen(vt100::Screen::application_cursor, false);
 
         // Named keys
         let bytes: Option<&[u8]> = match &event.logical_key {
@@ -4867,7 +4880,9 @@ impl App {
         // — their chords don't collide with query typing, jump labels, or
         // expand mode. NextMatch/PrevMatch/ToggleCase are handled at their
         // proper precedence inside the character arm below.
-        let search_action = self.keys.resolve_search(&event.logical_key, &self.modifiers);
+        let search_action = self
+            .keys
+            .resolve_search(&event.logical_key, &self.modifiers);
         match search_action {
             Some(SearchAction::Close) => {
                 let (path, saved, was_editing) = {
@@ -4935,7 +4950,9 @@ impl App {
             _ => {}
         }
 
-        let Some(search) = self.search.as_mut() else { return };
+        let Some(search) = self.search.as_mut() else {
+            return;
+        };
 
         // Text this key contributes to the query. The space bar arrives
         // as `NamedKey::Space` rather than `Character(" ")` — winit's
@@ -5260,8 +5277,7 @@ impl App {
         let Some(parser) = &mut self.parser else {
             return;
         };
-        let requests: Vec<Req> =
-            parser.callbacks_mut().pending_requests.drain(..).collect();
+        let requests: Vec<Req> = parser.callbacks_mut().pending_requests.drain(..).collect();
         if requests.is_empty() {
             return;
         }
@@ -5300,12 +5316,10 @@ impl App {
                 }
                 Req::QueryPalette(i) => {
                     if let Some(tr) = &self.term_renderer {
-                        reply.extend_from_slice(
-                            &veter_host::query::palette_color_report(
-                                i,
-                                tr.palette.indexed_rgb(i),
-                            ),
-                        );
+                        reply.extend_from_slice(&veter_host::query::palette_color_report(
+                            i,
+                            tr.palette.indexed_rgb(i),
+                        ));
                     }
                 }
                 Req::SetDynamic(which, rgb) => {
@@ -5320,12 +5334,10 @@ impl App {
                 }
                 Req::QueryDynamic(which) => {
                     if let Some(tr) = &self.term_renderer {
-                        reply.extend_from_slice(
-                            &veter_host::query::dynamic_color_report(
-                                which,
-                                tr.palette.dynamic_rgb(which),
-                            ),
-                        );
+                        reply.extend_from_slice(&veter_host::query::dynamic_color_report(
+                            which,
+                            tr.palette.dynamic_rgb(which),
+                        ));
                     }
                 }
             }
@@ -5372,8 +5384,7 @@ impl App {
             }
             // Keep whichever pending deadline is earliest.
             Some(due) => {
-                self.redraw_deadline =
-                    Some(self.redraw_deadline.map_or(due, |d| d.min(due)));
+                self.redraw_deadline = Some(self.redraw_deadline.map_or(due, |d| d.min(due)));
             }
         }
     }
@@ -5423,8 +5434,8 @@ impl App {
     /// the next chunk with it, and a handoff needs that chunk left for
     /// the session.
     fn spawn_pty_reader(&mut self, reader_fd: std::os::fd::OwnedFd) {
+        use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
         use std::os::fd::AsFd;
-        use nix::poll::{poll, PollFd, PollFlags, PollTimeout};
 
         let (tx, rx) = mpsc::sync_channel(PTY_QUEUE_CHUNKS);
         let (stop_rx, stop_tx) = nix::unistd::pipe().expect("Failed to create reader stop pipe");
@@ -5469,9 +5480,7 @@ impl App {
                     Ok(Some(n)) => {
                         let chunk = buf[..n].to_vec();
                         let sent =
-                            stats.timed(&stats.send_done, &stats.send_since, || {
-                                tx.send(chunk)
-                            });
+                            stats.timed(&stats.send_done, &stats.send_since, || tx.send(chunk));
                         stats.chunks.fetch_add(1, Ordering::Relaxed);
                         if sent.is_err() {
                             break;
@@ -5510,9 +5519,12 @@ impl App {
     /// reader. Until the session confirms, it can still fail, and the
     /// reader picks up where it left off.
     fn hand_off(&mut self, asked: handoff::Asked) -> bool {
-        use veter_host::handoff::{recv_verdict, send_handoff, send_refusal, Handoff};
+        use veter_host::handoff::{Handoff, recv_verdict, send_handoff, send_refusal};
 
-        let handoff::Asked { mut stream, request } = asked;
+        let handoff::Asked {
+            mut stream,
+            request,
+        } = asked;
         let (session, reattach) = match request {
             veter_host::handoff::Request::Describe => {
                 if let (Some(pty), Some(parser)) = (&self.pty, &self.parser) {
@@ -5804,7 +5816,11 @@ impl ApplicationHandler for App {
         let raw_handle = window.window_handle().unwrap().as_raw();
 
         let context_attrs = ContextAttributesBuilder::new().build(Some(raw_handle));
-        let gl_context = unsafe { gl_display.create_context(&gl_config, &context_attrs).unwrap() };
+        let gl_context = unsafe {
+            gl_display
+                .create_context(&gl_config, &context_attrs)
+                .unwrap()
+        };
 
         let size = window.inner_size();
         let surface_attrs = SurfaceAttributesBuilder::<WindowSurface>::new().build(
@@ -5812,8 +5828,11 @@ impl ApplicationHandler for App {
             NonZeroU32::new(size.width.max(1)).unwrap(),
             NonZeroU32::new(size.height.max(1)).unwrap(),
         );
-        let gl_surface =
-            unsafe { gl_display.create_window_surface(&gl_config, &surface_attrs).unwrap() };
+        let gl_surface = unsafe {
+            gl_display
+                .create_window_surface(&gl_config, &surface_attrs)
+                .unwrap()
+        };
         let gl_context = gl_context.make_current(&gl_surface).unwrap();
 
         let gl_renderer = unsafe {
@@ -5893,8 +5912,7 @@ impl ApplicationHandler for App {
         let mut vft_engine = vft::VftEngine::with_wakeup(vft_wakeup.clone());
         vft_engine.set_hooks(vft_hooks.clone());
 
-        let mut prt_engine =
-            prt::PrtEngine::with_metrics_and_wakeup(cell_px, scale, vft_wakeup);
+        let mut prt_engine = prt::PrtEngine::with_metrics_and_wakeup(cell_px, scale, vft_wakeup);
         prt_engine.set_vft_hooks(vft_hooks);
         // Same palette as the top-level VGE engine, inherited by every
         // per-portal VGE engine PRT spawns; each portal keys its
@@ -6053,17 +6071,19 @@ impl ApplicationHandler for App {
                         let now = Instant::now();
                         let radius = self.click_radius();
                         let is_double =
-                            self.last_click.as_ref().is_some_and(|(t, prev_target, prev_pos)| {
-                                if now.duration_since(*t) >= DOUBLE_CLICK_INTERVAL {
-                                    return false;
-                                }
-                                if prev_target != &target {
-                                    return false;
-                                }
-                                let dx = pos.x - prev_pos.x;
-                                let dy = pos.y - prev_pos.y;
-                                dx * dx + dy * dy <= radius * radius
-                            });
+                            self.last_click
+                                .as_ref()
+                                .is_some_and(|(t, prev_target, prev_pos)| {
+                                    if now.duration_since(*t) >= DOUBLE_CLICK_INTERVAL {
+                                        return false;
+                                    }
+                                    if prev_target != &target {
+                                        return false;
+                                    }
+                                    let dx = pos.x - prev_pos.x;
+                                    let dy = pos.y - prev_pos.y;
+                                    dx * dx + dy * dy <= radius * radius
+                                });
                         let alt = self.modifiers.alt_key();
                         // An image under the pointer is a *candidate*:
                         // whether this press selects it depends on
@@ -6492,12 +6512,11 @@ impl ApplicationHandler for App {
                             None
                         }
                     });
-                    let search_ctx =
-                        self.search.as_ref().map(|s| prt::render::PortalSearchCtx {
-                            remaining_path: s.target_path.as_slice(),
-                            matches: s.matches.as_slice(),
-                            current: s.current,
-                        });
+                    let search_ctx = self.search.as_ref().map(|s| prt::render::PortalSearchCtx {
+                        remaining_path: s.target_path.as_slice(),
+                        matches: s.matches.as_slice(),
+                        current: s.current,
+                    });
 
                     tr.render(
                         canvas,
@@ -6510,9 +6529,7 @@ impl ApplicationHandler for App {
                         portal_sel_ctx.as_ref(),
                         search_ctx.as_ref(),
                         self.vge_selection.as_ref(),
-                        self.search
-                            .as_ref()
-                            .map_or(&[], |s| s.vge_hints.as_slice()),
+                        self.search.as_ref().map_or(&[], |s| s.vge_hints.as_slice()),
                     );
 
                     // Jump labels, then the search input bar — both drawn
@@ -6597,7 +6614,10 @@ impl ApplicationHandler for App {
         // Cleared before the drain, so bytes arriving mid-pass queue a
         // fresh wakeup instead of being stranded in the channel.
         self.pty_wake_pending.store(false, Ordering::Release);
-        let asked = self.handoff.as_ref().and_then(|h| h.requests.try_recv().ok());
+        let asked = self
+            .handoff
+            .as_ref()
+            .and_then(|h| h.requests.try_recv().ok());
         if let Some(asked) = asked
             && self.hand_off(asked)
         {
@@ -6608,7 +6628,8 @@ impl ApplicationHandler for App {
         let bytes_before = self.trace.bytes;
         let pass = self.process_pty_output();
         let drained = self.trace.bytes - bytes_before;
-        self.trace.pass(drain_start.elapsed(), drained, pass.backlog);
+        self.trace
+            .pass(drain_start.elapsed(), drained, pass.backlog);
         self.pty_backlog = pass.backlog;
         self.drain_pending_clipboard();
         self.drain_pending_window_title();
@@ -6767,9 +6788,7 @@ fn trace_keyboard_send(bytes: &[u8]) {
     use std::io::Write;
     static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let enabled = *ENABLED.get_or_init(|| {
-        std::env::var_os("VETER_DEBUG_INPUT")
-            .map(|v| v != "0" && !v.is_empty())
-            == Some(true)
+        std::env::var_os("VETER_DEBUG_INPUT").map(|v| v != "0" && !v.is_empty()) == Some(true)
     });
     if !enabled {
         return;
@@ -6811,8 +6830,7 @@ mod kitty_keyboard_tests {
     use super::*;
 
     fn enc(key: Key, mods: ModifiersState) -> Option<String> {
-        encode_kitty_disambiguated(&key, mods)
-            .map(|b| String::from_utf8(b).unwrap())
+        encode_kitty_disambiguated(&key, mods).map(|b| String::from_utf8(b).unwrap())
     }
 
     fn ch(c: &str) -> Key {
@@ -6832,8 +6850,14 @@ mod kitty_keyboard_tests {
 
     #[test]
     fn modifiers_are_one_plus_their_bits() {
-        assert_eq!(enc(ch("a"), ModifiersState::CONTROL).as_deref(), Some("\x1b[97;5u"));
-        assert_eq!(enc(ch("a"), ModifiersState::ALT).as_deref(), Some("\x1b[97;3u"));
+        assert_eq!(
+            enc(ch("a"), ModifiersState::CONTROL).as_deref(),
+            Some("\x1b[97;5u")
+        );
+        assert_eq!(
+            enc(ch("a"), ModifiersState::ALT).as_deref(),
+            Some("\x1b[97;3u")
+        );
         assert_eq!(
             enc(ch("a"), ModifiersState::CONTROL | ModifiersState::ALT).as_deref(),
             Some("\x1b[97;7u")
@@ -6876,7 +6900,10 @@ mod kitty_keyboard_tests {
         // Shift alone is just a capital letter, not an ambiguity.
         assert_eq!(enc(ch("A"), ModifiersState::SHIFT), None);
         // And a bare modifier press is nothing at all.
-        assert_eq!(enc(Key::Named(NamedKey::Control), ModifiersState::CONTROL), None);
+        assert_eq!(
+            enc(Key::Named(NamedKey::Control), ModifiersState::CONTROL),
+            None
+        );
     }
 
     /// Ctrl+[ and Esc share a byte in the legacy encoding; under the
@@ -6884,7 +6911,10 @@ mod kitty_keyboard_tests {
     /// flag is named for.
     #[test]
     fn ctrl_bracket_stops_colliding_with_esc() {
-        assert_eq!(enc(ch("["), ModifiersState::CONTROL).as_deref(), Some("\x1b[91;5u"));
+        assert_eq!(
+            enc(ch("["), ModifiersState::CONTROL).as_deref(),
+            Some("\x1b[91;5u")
+        );
         assert_eq!(
             enc(Key::Named(NamedKey::Escape), ModifiersState::empty()).as_deref(),
             Some("\x1b[27u")
@@ -7229,7 +7259,10 @@ mod jump_label_tests {
                 excluded.insert(c.to_ascii_lowercase());
             }
         }
-        assert!(excluded.contains(&'i'), "expected 'i' excluded, got {excluded:?}");
+        assert!(
+            excluded.contains(&'i'),
+            "expected 'i' excluded, got {excluded:?}"
+        );
         let labels = assign_jump_labels(&visible, &excluded, JUMP_LABEL_ALPHABET, |_| None);
         assert!(
             labels.iter().all(|(_, c)| *c != 'i'),
@@ -7311,7 +7344,12 @@ mod jump_label_tests {
         // viewport and match 4 has arrived.
         let before = ['a', 's', 'd', 'f'];
         let previous = |idx: usize| before.get(idx).copied();
-        let labels = assign_jump_labels(&[1, 2, 3, 4], &HashSet::new(), HINT_LABEL_ALPHABET, previous);
+        let labels = assign_jump_labels(
+            &[1, 2, 3, 4],
+            &HashSet::new(),
+            HINT_LABEL_ALPHABET,
+            previous,
+        );
         assert_eq!(labels, vec![(1, 's'), (2, 'd'), (3, 'f'), (4, 'a')]);
     }
 
@@ -7590,7 +7628,10 @@ mod window_title_tests {
             requests_from(b"\x1b]4;1;rgb:ff/00/80\x1b\\"),
             vec![Req::SetPalette(1, (0xff, 0x00, 0x80))],
         );
-        assert_eq!(requests_from(b"\x1b]104\x07"), vec![Req::ResetPalette(None)]);
+        assert_eq!(
+            requests_from(b"\x1b]104\x07"),
+            vec![Req::ResetPalette(None)]
+        );
         assert_eq!(
             requests_from(b"\x1b[22;0;0t\x1b[23;0;0t"),
             vec![Req::PushTitle, Req::PopTitle],
@@ -7630,9 +7671,15 @@ mod window_title_tests {
 
     #[test]
     fn sanitize_drops_control_chars_and_clamps() {
-        assert_eq!(sanitize_window_title("  vim \x07~/notes\x1b  "), "vim ~/notes");
+        assert_eq!(
+            sanitize_window_title("  vim \x07~/notes\x1b  "),
+            "vim ~/notes"
+        );
         let long = "x".repeat(MAX_TITLE_CHARS * 2);
-        assert_eq!(sanitize_window_title(&long).chars().count(), MAX_TITLE_CHARS);
+        assert_eq!(
+            sanitize_window_title(&long).chars().count(),
+            MAX_TITLE_CHARS
+        );
         assert_eq!(sanitize_window_title("\x01\x02"), "");
     }
 
@@ -7641,13 +7688,22 @@ mod window_title_tests {
         let mut parser =
             vt100::Parser::new_with_callbacks(24, 80, 0, clipboard::HostCallbacks::default());
         parser.process(b"\x1b]2;second\x07");
-        assert_eq!(parser.callbacks_mut().pending_title.take().as_deref(), Some("second"));
+        assert_eq!(
+            parser.callbacks_mut().pending_title.take().as_deref(),
+            Some("second")
+        );
         // OSC 0 sets icon name and title together; the title half lands.
         parser.process(b"\x1b]0;both\x1b\\");
-        assert_eq!(parser.callbacks_mut().pending_title.take().as_deref(), Some("both"));
+        assert_eq!(
+            parser.callbacks_mut().pending_title.take().as_deref(),
+            Some("both")
+        );
         // Only the most recent one survives an undrained burst.
         parser.process(b"\x1b]2;a\x07\x1b]2;b\x07");
-        assert_eq!(parser.callbacks_mut().pending_title.take().as_deref(), Some("b"));
+        assert_eq!(
+            parser.callbacks_mut().pending_title.take().as_deref(),
+            Some("b")
+        );
     }
 
     #[test]
@@ -7659,4 +7715,3 @@ mod window_title_tests {
         assert_eq!(window_title_for(&sanitize_window_title(&raw)), "Veter");
     }
 }
-

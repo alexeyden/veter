@@ -4,9 +4,9 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::sync::mpsc::{self, Receiver, Sender};
 
-use nix::pty::{forkpty, ForkptyResult, Winsize};
-use nix::sys::signal::{kill, Signal};
-use nix::unistd::{execvp, Pid};
+use nix::pty::{ForkptyResult, Winsize, forkpty};
+use nix::sys::signal::{Signal, kill};
+use nix::unistd::{Pid, execvp};
 
 /// What the child execs.
 #[derive(Clone, Debug, Default)]
@@ -89,12 +89,7 @@ impl Pty {
     /// `Program::Command(argv)` (from `veter -e …`) execs that program
     /// directly instead — the standard terminal entry-point-command
     /// behaviour (`xterm -e`, `alacritty -e`).
-    pub fn new(
-        rows: u16,
-        cols: u16,
-        cell_px: (u16, u16),
-        program: Program,
-    ) -> io::Result<Self> {
+    pub fn new(rows: u16, cols: u16, cell_px: (u16, u16), program: Program) -> io::Result<Self> {
         let (xpixel, ypixel) = pixel_size(rows, cols, cell_px);
         let winsize = Winsize {
             ws_row: rows,
@@ -103,8 +98,7 @@ impl Pty {
             ws_ypixel: ypixel,
         };
 
-        let result = unsafe { forkpty(Some(&winsize), None) }
-            .map_err(io::Error::other)?;
+        let result = unsafe { forkpty(Some(&winsize), None) }.map_err(io::Error::other)?;
 
         match result {
             ForkptyResult::Child => {
@@ -116,9 +110,7 @@ impl Pty {
                 // input queue. These two say "you are under veter" and
                 // carry the static protocol caps no ioctl reports; the
                 // live cell metrics come from `TIOCGWINSZ` instead.
-                for (name, value) in
-                    veter_host::env::host_vars(env!("CARGO_PKG_VERSION"))
-                {
+                for (name, value) in veter_host::env::host_vars(env!("CARGO_PKG_VERSION")) {
                     unsafe { std::env::set_var(name, value) };
                 }
                 // `veter -e <command>`: exec the requested program
@@ -149,9 +141,7 @@ impl Pty {
                         .ok()
                         .and_then(|p| p.parent().map(|d| d.join("vmux")))
                         .filter(|p| p.is_file())
-                        .and_then(|p| {
-                            CString::new(p.as_os_str().as_bytes()).ok()
-                        });
+                        .and_then(|p| CString::new(p.as_os_str().as_bytes()).ok());
                     if let Some(abs) = neighbor {
                         let _ = execvp(&abs, &[&argv0]);
                     }
@@ -174,8 +164,7 @@ impl Pty {
                 // can block on `write(2)` independently of the reader
                 // thread (full-duplex on the same open file description)
                 // and of `resize`/`dup_master` on the main thread.
-                let writer_fd = nix::unistd::dup(master.as_raw_fd())
-                    .map_err(io::Error::other)?;
+                let writer_fd = nix::unistd::dup(master.as_raw_fd()).map_err(io::Error::other)?;
                 let writer_fd = unsafe { OwnedFd::from_raw_fd(writer_fd) };
                 let (writer_tx, writer_rx) = mpsc::channel::<Vec<u8>>();
                 std::thread::spawn(move || writer_loop(writer_fd, writer_rx));
@@ -242,8 +231,7 @@ impl Pty {
     }
 
     pub fn dup_master(&self) -> io::Result<OwnedFd> {
-        let fd = nix::unistd::dup(self.master.as_raw_fd())
-            .map_err(io::Error::other)?;
+        let fd = nix::unistd::dup(self.master.as_raw_fd()).map_err(io::Error::other)?;
         Ok(unsafe { OwnedFd::from_raw_fd(fd) })
     }
 }
@@ -272,7 +260,10 @@ mod tests {
 
     #[test]
     fn pixel_size_saturates() {
-        assert_eq!(pixel_size(u16::MAX, u16::MAX, (12, 28)), (u16::MAX, u16::MAX));
+        assert_eq!(
+            pixel_size(u16::MAX, u16::MAX, (12, 28)),
+            (u16::MAX, u16::MAX)
+        );
         assert_eq!(pixel_size(24, 80, (0, 0)), (0, 0));
     }
 }

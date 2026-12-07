@@ -271,7 +271,9 @@ impl Chord {
             KeyMatch::Char(want) => {
                 let Key::Character(c) = key else { return false };
                 let mut chars = c.chars();
-                let Some(got) = chars.next() else { return false };
+                let Some(got) = chars.next() else {
+                    return false;
+                };
                 if chars.next().is_some() {
                     return false;
                 }
@@ -287,7 +289,9 @@ impl Chord {
 
 fn parse_key_token(tok: &str, spec: &str) -> Result<KeyMatch, String> {
     let mut chars = tok.chars();
-    let first = chars.next().ok_or_else(|| format!("chord '{spec}' has an empty key"))?;
+    let first = chars
+        .next()
+        .ok_or_else(|| format!("chord '{spec}' has an empty key"))?;
     if chars.next().is_none() {
         return Ok(KeyMatch::Char(first));
     }
@@ -664,8 +668,14 @@ impl KeyBindings {
         let ds = &defaults.search;
         let search = vec![
             (parse(&s.close, &ds.close), SearchAction::Close),
-            (parse(&s.next_match, &ds.next_match), SearchAction::NextMatch),
-            (parse(&s.prev_match, &ds.prev_match), SearchAction::PrevMatch),
+            (
+                parse(&s.next_match, &ds.next_match),
+                SearchAction::NextMatch,
+            ),
+            (
+                parse(&s.prev_match, &ds.prev_match),
+                SearchAction::PrevMatch,
+            ),
             (
                 parse(&s.toggle_case, &ds.toggle_case),
                 SearchAction::ToggleCase,
@@ -754,11 +764,7 @@ impl KeyBindings {
 /// Everything else is copied through untouched, including the newline a
 /// TOML basic string already produced from `\n` — which is what makes
 /// `input = "cd %q\n"` press Enter as well as type the line.
-pub fn expand_selection_input(
-    template: &str,
-    selection: &str,
-    kind: Option<HintKind>,
-) -> String {
+pub fn expand_selection_input(template: &str, selection: &str, kind: Option<HintKind>) -> String {
     let mut out = String::with_capacity(template.len() + selection.len());
     let mut chars = template.chars().peekable();
     while let Some(ch) = chars.next() {
@@ -914,7 +920,12 @@ fn config_path() -> Option<PathBuf> {
         return Some(PathBuf::from(dir).join("veter").join("config.toml"));
     }
     let home = std::env::var_os("HOME").filter(|s| !s.is_empty())?;
-    Some(PathBuf::from(home).join(".config").join("veter").join("config.toml"))
+    Some(
+        PathBuf::from(home)
+            .join(".config")
+            .join("veter")
+            .join("config.toml"),
+    )
 }
 
 #[cfg(test)]
@@ -1041,7 +1052,11 @@ mod tests {
         let mut seen: Vec<&str> = keys.clone();
         seen.sort_unstable();
         seen.dedup();
-        assert_eq!(seen.len(), keys.len(), "duplicate key in the example config");
+        assert_eq!(
+            seen.len(),
+            keys.len(),
+            "duplicate key in the example config"
+        );
     }
 
     #[test]
@@ -1119,9 +1134,10 @@ mod tests {
             Some(SelectionAction::Command(r#"firefox "$1""#.into()))
         );
         // Unbound key → None.
-        assert!(keys
-            .resolve_selection_action(&Key::Character("z".into()), &none)
-            .is_none());
+        assert!(
+            keys.resolve_selection_action(&Key::Character("z".into()), &none)
+                .is_none()
+        );
     }
 
     #[test]
@@ -1143,15 +1159,24 @@ mod tests {
         };
         // TOML's `\n` is already a newline by the time we see it.
         assert_eq!(template, "cd %q\n");
-        assert_eq!(expand_selection_input(&template, "veter", None), "cd 'veter'\n");
+        assert_eq!(
+            expand_selection_input(&template, "veter", None),
+            "cd 'veter'\n"
+        );
     }
 
     #[test]
     fn expand_selection_input_placeholders() {
         // Bare `%` is verbatim, `%q` quotes, `%%` is a literal percent.
         assert_eq!(expand_selection_input("cd %", "veter", None), "cd veter");
-        assert_eq!(expand_selection_input("cd %q", "my dir", None), "cd 'my dir'");
-        assert_eq!(expand_selection_input("cd %q", "it's", None), r#"cd 'it'\''s'"#);
+        assert_eq!(
+            expand_selection_input("cd %q", "my dir", None),
+            "cd 'my dir'"
+        );
+        assert_eq!(
+            expand_selection_input("cd %q", "it's", None),
+            r#"cd 'it'\''s'"#
+        );
         assert_eq!(expand_selection_input("100%% of %", "x", None), "100% of x");
         // A trailing `%` still substitutes; a template with no
         // placeholder is sent as-is.
@@ -1196,9 +1221,10 @@ mod tests {
         // Only the last entry is well-formed.
         let keys = cfg.key_bindings();
         assert_eq!(keys.selection.len(), 1);
-        assert!(keys
-            .resolve_selection_action(&Key::Character("c".into()), &ModifiersState::empty())
-            .is_some());
+        assert!(
+            keys.resolve_selection_action(&Key::Character("c".into()), &ModifiersState::empty())
+                .is_some()
+        );
     }
 
     #[test]
@@ -1218,9 +1244,10 @@ mod tests {
         // The bad entry is dropped; the good one still binds.
         let keys = cfg.key_bindings();
         assert_eq!(keys.selection.len(), 1);
-        assert!(keys
-            .resolve_selection_action(&Key::Character("o".into()), &ModifiersState::empty())
-            .is_some());
+        assert!(
+            keys.resolve_selection_action(&Key::Character("o".into()), &ModifiersState::empty())
+                .is_some()
+        );
     }
 
     #[test]

@@ -134,7 +134,12 @@ impl Rgba {
     #[must_use]
     pub fn grey(self) -> Self {
         let v = (self.luminance() * 255.0).round() as u8;
-        Self { r: v, g: v, b: v, a: self.a }
+        Self {
+            r: v,
+            g: v,
+            b: v,
+            a: self.a,
+        }
     }
 
     /// sRGB-weighted relative luminance, `0.0`..=`1.0`. Used to pick
@@ -216,7 +221,9 @@ impl<'de> Deserialize<'de> for Accent {
     {
         let s = String::deserialize(deserializer)?;
         if s.starts_with('#') {
-            Rgba::parse(&s).map(Self::Color).map_err(serde::de::Error::custom)
+            Rgba::parse(&s)
+                .map(Self::Color)
+                .map_err(serde::de::Error::custom)
         } else if veter_host::vge::is_swatch_name(&s) {
             Ok(Self::Swatch(s))
         } else {
@@ -916,8 +923,12 @@ fn veter() -> Theme {
         cursor: None,
         selection_bg: None,
         selection_fg: None,
-        accents: [c(0x56799f), c(0x9f5685), c(0x9f7c56)].map(Accent::from).to_vec(),
-        swatches: swatch_set([0xd05c5c, 0xcf7d3c, 0xc9a84c, 0x5ca05c, 0x4c9f9f, 0x56799f, 0xb05c9f, 0x8c6cc0]),
+        accents: [c(0x56799f), c(0x9f5685), c(0x9f7c56)]
+            .map(Accent::from)
+            .to_vec(),
+        swatches: swatch_set([
+            0xd05c5c, 0xcf7d3c, 0xc9a84c, 0x5ca05c, 0x4c9f9f, 0x56799f, 0xb05c9f, 0x8c6cc0,
+        ]),
         surface: Some(c(0x26262a)),
         surface_inset: Some(c(0x1a1a1e)),
         text: Some(c(0xebebeb)),
@@ -960,8 +971,12 @@ fn tokyonight_storm() -> Theme {
         cursor: Some(c(0xc0caf5)),
         selection_bg: Some(c(0x2e3c64)),
         selection_fg: Some(c(0xc0caf5)),
-        accents: [c(0x7aa2f7), c(0xbb9af7), c(0x7dcfff)].map(Accent::from).to_vec(),
-        swatches: swatch_set([0xf7768e, 0xff9e64, 0xe0af68, 0x9ece6a, 0x7dcfff, 0x7aa2f7, 0xbb9af7, 0x9d7cd8]),
+        accents: [c(0x7aa2f7), c(0xbb9af7), c(0x7dcfff)]
+            .map(Accent::from)
+            .to_vec(),
+        swatches: swatch_set([
+            0xf7768e, 0xff9e64, 0xe0af68, 0x9ece6a, 0x7dcfff, 0x7aa2f7, 0xbb9af7, 0x9d7cd8,
+        ]),
         ..derived()
     }
 }
@@ -976,18 +991,34 @@ fn tokyonight_storm() -> Theme {
 fn tokyonight_day() -> Theme {
     Theme {
         ansi: [
-            c(0xb4b5b9), c(0xf52a65), c(0x587539), c(0x8c6c3e),
-            c(0x2e7de9), c(0x9854f1), c(0x007197), c(0x6172b0),
-            c(0xa1a6c5), c(0xff4774), c(0x5c8524), c(0xa27629),
-            c(0x358aff), c(0xa463ff), c(0x007ea8), c(0x3760bf),
+            c(0xb4b5b9),
+            c(0xf52a65),
+            c(0x587539),
+            c(0x8c6c3e),
+            c(0x2e7de9),
+            c(0x9854f1),
+            c(0x007197),
+            c(0x6172b0),
+            c(0xa1a6c5),
+            c(0xff4774),
+            c(0x5c8524),
+            c(0xa27629),
+            c(0x358aff),
+            c(0xa463ff),
+            c(0x007ea8),
+            c(0x3760bf),
         ],
         background: c(0xe1e2e7),
         foreground: c(0x3760bf),
         cursor: Some(c(0x3760bf)),
         selection_bg: Some(c(0xb7c1e3)),
         selection_fg: Some(c(0x3760bf)),
-        accents: [c(0x2e7de9), c(0x9854f1), c(0x007197)].map(Accent::from).to_vec(),
-        swatches: swatch_set([0xf52a65, 0xb15c00, 0x8c6c3e, 0x587539, 0x007197, 0x2e7de9, 0x9854f1, 0x7847bd]),
+        accents: [c(0x2e7de9), c(0x9854f1), c(0x007197)]
+            .map(Accent::from)
+            .to_vec(),
+        swatches: swatch_set([
+            0xf52a65, 0xb15c00, 0x8c6c3e, 0x587539, 0x007197, 0x2e7de9, 0x9854f1, 0x7847bd,
+        ]),
         ..derived()
     }
 }
@@ -1021,8 +1052,12 @@ fn catppuccin_mocha() -> Theme {
         // near-white fill there swallows the row it highlights.
         selection_bg: Some(c(0x585b70)),
         selection_fg: None,
-        accents: [c(0x89b4fa), c(0xcba6f7), c(0x94e2d5)].map(Accent::from).to_vec(),
-        swatches: swatch_set([0xf38ba8, 0xfab387, 0xf9e2af, 0xa6e3a1, 0x94e2d5, 0x89b4fa, 0xf5c2e7, 0xcba6f7]),
+        accents: [c(0x89b4fa), c(0xcba6f7), c(0x94e2d5)]
+            .map(Accent::from)
+            .to_vec(),
+        swatches: swatch_set([
+            0xf38ba8, 0xfab387, 0xf9e2af, 0xa6e3a1, 0x94e2d5, 0x89b4fa, 0xf5c2e7, 0xcba6f7,
+        ]),
         ..derived()
     }
 }
@@ -1033,10 +1068,22 @@ fn catppuccin_mocha() -> Theme {
 fn catppuccin_latte() -> Theme {
     Theme {
         ansi: [
-            c(0xbcc0cc), c(0xd20f39), c(0x40a02b), c(0xdf8e1d),
-            c(0x1e66f5), c(0xea76cb), c(0x179299), c(0x5c5f77),
-            c(0xacb0be), c(0xd20f39), c(0x40a02b), c(0xdf8e1d),
-            c(0x1e66f5), c(0xea76cb), c(0x179299), c(0x6c6f85),
+            c(0xbcc0cc),
+            c(0xd20f39),
+            c(0x40a02b),
+            c(0xdf8e1d),
+            c(0x1e66f5),
+            c(0xea76cb),
+            c(0x179299),
+            c(0x5c5f77),
+            c(0xacb0be),
+            c(0xd20f39),
+            c(0x40a02b),
+            c(0xdf8e1d),
+            c(0x1e66f5),
+            c(0xea76cb),
+            c(0x179299),
+            c(0x6c6f85),
         ],
         background: c(0xeff1f5),
         foreground: c(0x4c4f69),
@@ -1046,8 +1093,12 @@ fn catppuccin_latte() -> Theme {
         // marks when it sits under ordinary shell text.
         selection_bg: Some(c(0xacb0be)),
         selection_fg: None,
-        accents: [c(0x1e66f5), c(0x8839ef), c(0x179299)].map(Accent::from).to_vec(),
-        swatches: swatch_set([0xd20f39, 0xfe640b, 0xdf8e1d, 0x40a02b, 0x179299, 0x1e66f5, 0xea76cb, 0x8839ef]),
+        accents: [c(0x1e66f5), c(0x8839ef), c(0x179299)]
+            .map(Accent::from)
+            .to_vec(),
+        swatches: swatch_set([
+            0xd20f39, 0xfe640b, 0xdf8e1d, 0x40a02b, 0x179299, 0x1e66f5, 0xea76cb, 0x8839ef,
+        ]),
         ..derived()
     }
 }
@@ -1081,8 +1132,12 @@ fn gruvbox_dark() -> Theme {
         cursor: Some(c(0xebdbb2)),
         selection_bg: Some(c(0x504945)),
         selection_fg: None,
-        accents: [c(0x83a598), c(0xd3869b), c(0xfabd2f)].map(Accent::from).to_vec(),
-        swatches: swatch_set([0xfb4934, 0xfe8019, 0xfabd2f, 0xb8bb26, 0x8ec07c, 0x83a598, 0xd3869b, 0xb16286]),
+        accents: [c(0x83a598), c(0xd3869b), c(0xfabd2f)]
+            .map(Accent::from)
+            .to_vec(),
+        swatches: swatch_set([
+            0xfb4934, 0xfe8019, 0xfabd2f, 0xb8bb26, 0x8ec07c, 0x83a598, 0xd3869b, 0xb16286,
+        ]),
         ..derived()
     }
 }
@@ -1115,8 +1170,12 @@ fn nord() -> Theme {
         cursor: Some(c(0xd8dee9)),
         selection_bg: Some(c(0x434c5e)),
         selection_fg: None,
-        accents: [c(0x88c0d0), c(0xb48ead), c(0x81a1c1)].map(Accent::from).to_vec(),
-        swatches: swatch_set([0xbf616a, 0xd08770, 0xebcb8b, 0xa3be8c, 0x88c0d0, 0x81a1c1, 0xb48ead, 0xb48ead]),
+        accents: [c(0x88c0d0), c(0xb48ead), c(0x81a1c1)]
+            .map(Accent::from)
+            .to_vec(),
+        swatches: swatch_set([
+            0xbf616a, 0xd08770, 0xebcb8b, 0xa3be8c, 0x88c0d0, 0x81a1c1, 0xb48ead, 0xb48ead,
+        ]),
         ..derived()
     }
 }
@@ -1130,10 +1189,22 @@ fn nord() -> Theme {
 fn aero() -> Theme {
     Theme {
         ansi: [
-            c(0xb8cbe0), c(0xc62a1e), c(0x2e8a1f), c(0xb86a00),
-            c(0x1d5fd6), c(0xb02a7c), c(0x0a7ab8), c(0x4a6f93),
-            c(0x8fa6bd), c(0xe0402f), c(0x3aa82a), c(0xd08300),
-            c(0x3a7ff0), c(0xd2338f), c(0x0a86d8), c(0x23394f),
+            c(0xb8cbe0),
+            c(0xc62a1e),
+            c(0x2e8a1f),
+            c(0xb86a00),
+            c(0x1d5fd6),
+            c(0xb02a7c),
+            c(0x0a7ab8),
+            c(0x4a6f93),
+            c(0x8fa6bd),
+            c(0xe0402f),
+            c(0x3aa82a),
+            c(0xd08300),
+            c(0x3a7ff0),
+            c(0xd2338f),
+            c(0x0a86d8),
+            c(0x23394f),
         ],
         background: c(0xeaf4fc),
         foreground: c(0x0d2f52),
@@ -1141,8 +1212,12 @@ fn aero() -> Theme {
         // The light-blue selection box of a Win7 explorer.
         selection_bg: Some(c(0xb3daf9)),
         selection_fg: None,
-        accents: [c(0x0a86d8), c(0x7a3fd6), c(0x1d5fd6)].map(Accent::from).to_vec(),
-        swatches: swatch_set([0xd42a1e, 0xe57a00, 0xc89400, 0x2e9e1f, 0x0a86d8, 0x1d5fd6, 0xd2338f, 0x7a3fd6]),
+        accents: [c(0x0a86d8), c(0x7a3fd6), c(0x1d5fd6)]
+            .map(Accent::from)
+            .to_vec(),
+        swatches: swatch_set([
+            0xd42a1e, 0xe57a00, 0xc89400, 0x2e9e1f, 0x0a86d8, 0x1d5fd6, 0xd2338f, 0x7a3fd6,
+        ]),
         ..derived()
     }
 }
@@ -1153,18 +1228,34 @@ fn aero() -> Theme {
 fn aero_dark() -> Theme {
     Theme {
         ansi: [
-            c(0x1a2c44), c(0xff6b5a), c(0x6fcf3f), c(0xffb43c),
-            c(0x5a9cff), c(0xf07ac4), c(0x3fb8ff), c(0xa9c8e4),
-            c(0x4a6f93), c(0xff8a7a), c(0x8fdc4f), c(0xffc54a),
-            c(0x86b8ff), c(0xff9ad6), c(0x6fd3f7), c(0xe6f2fb),
+            c(0x1a2c44),
+            c(0xff6b5a),
+            c(0x6fcf3f),
+            c(0xffb43c),
+            c(0x5a9cff),
+            c(0xf07ac4),
+            c(0x3fb8ff),
+            c(0xa9c8e4),
+            c(0x4a6f93),
+            c(0xff8a7a),
+            c(0x8fdc4f),
+            c(0xffc54a),
+            c(0x86b8ff),
+            c(0xff9ad6),
+            c(0x6fd3f7),
+            c(0xe6f2fb),
         ],
         background: c(0x0d1a2b),
         foreground: c(0xd4e8fa),
         cursor: Some(c(0x6fd3f7)),
         selection_bg: Some(c(0x1f4f7c)),
         selection_fg: None,
-        accents: [c(0x3fb8ff), c(0xb08aff), c(0x86b8ff)].map(Accent::from).to_vec(),
-        swatches: swatch_set([0xff6b5a, 0xff9a2e, 0xffc54a, 0x8fdc4f, 0x6fd3f7, 0x86b8ff, 0xff9ad6, 0xc6a2ff]),
+        accents: [c(0x3fb8ff), c(0xb08aff), c(0x86b8ff)]
+            .map(Accent::from)
+            .to_vec(),
+        swatches: swatch_set([
+            0xff6b5a, 0xff9a2e, 0xffc54a, 0x8fdc4f, 0x6fd3f7, 0x86b8ff, 0xff9ad6, 0xc6a2ff,
+        ]),
         ..derived()
     }
 }
@@ -1384,8 +1475,14 @@ mod tests {
                 toward_ink(&t, t.warn_border()),
                 toward_ink(&t, t.warn_text()),
             );
-            assert!(border > fill, "{name}: warn border must read against its own fill");
-            assert!(text > border, "{name}: warn text must read against the border");
+            assert!(
+                border > fill,
+                "{name}: warn border must read against its own fill"
+            );
+            assert!(
+                text > border,
+                "{name}: warn text must read against the border"
+            );
             assert!(
                 text - fill > 0.25,
                 "{name}: warn text is too close to the fill it sits on"
@@ -1442,7 +1539,10 @@ mod tests {
     #[test]
     fn search_chip_text_follows_the_search_accent() {
         let t = builtin("veter").unwrap();
-        assert_eq!(t.text_on_search_accent(t.accent_primary()), t.text_on_accent());
+        assert_eq!(
+            t.text_on_search_accent(t.accent_primary()),
+            t.text_on_accent()
+        );
         let yellow = Rgba::rgb(0xff, 0xd7, 0x00);
         assert!(t.text_on_search_accent(yellow).luminance() < 0.25);
         assert!(t.text_on_accent().luminance() > 0.8);
@@ -1460,7 +1560,10 @@ mod tests {
                 ..builtin(name).unwrap()
             };
             let gap = (t.text_on_accent().luminance() - t.accent_primary().luminance()).abs();
-            assert!(gap > 0.35, "{name}: text on the accent barely reads ({gap:.2})");
+            assert!(
+                gap > 0.35,
+                "{name}: text on the accent barely reads ({gap:.2})"
+            );
         }
     }
 
@@ -1499,7 +1602,11 @@ mod tests {
     #[test]
     fn a_builtin_swatch_is_the_schemes_own() {
         let t = builtin("tokyonight-day").unwrap();
-        let orange = t.swatches().into_iter().find(|s| s.name == "orange").unwrap();
+        let orange = t
+            .swatches()
+            .into_iter()
+            .find(|s| s.name == "orange")
+            .unwrap();
         assert_eq!(orange.fill, Rgba::rgb(0xb1, 0x5c, 0x00));
         assert!(orange.text.luminance() > 0.8, "light text on a dark orange");
     }
@@ -1531,7 +1638,11 @@ mod tests {
         assert_eq!(get("orange").fill, Rgba::rgb(0xff, 0x88, 0x00));
         assert_eq!(get("orange").text, Rgba::rgb(0, 0, 0));
         assert_eq!(get("teal").fill, Rgba::rgb(0, 0x80, 0x80));
-        assert_eq!(get("red").fill, Rgba::rgb(0xbf, 0x61, 0x6a), "nord's own red kept");
+        assert_eq!(
+            get("red").fill,
+            Rgba::rgb(0xbf, 0x61, 0x6a),
+            "nord's own red kept"
+        );
     }
 
     /// An accent can name a swatch, and then it is that swatch — its
@@ -1586,7 +1697,14 @@ mod tests {
         let t = resolve(&section, None);
         assert_eq!(t.text_on_accent, vec![Rgba::rgb(0xf5, 0xf5, 0xf5)]);
         let texts: Vec<Rgba> = t.accent_slots().iter().map(|s| s.text).collect();
-        assert_eq!(texts, [Rgba::rgb(0xf5, 0xf5, 0xf5), t.text_on(light), t.text_on(dark)]);
+        assert_eq!(
+            texts,
+            [
+                Rgba::rgb(0xf5, 0xf5, 0xf5),
+                t.text_on(light),
+                t.text_on(dark)
+            ]
+        );
         assert!(t.text_on(light).luminance() < 0.25);
 
         let section: toml::Table = toml::from_str(
@@ -1598,7 +1716,10 @@ mod tests {
         .unwrap();
         let t = resolve(&section, None);
         let palette = t.host_palette();
-        assert_eq!(palette.accents[1].text, Rgba::rgb(0, 0, 0).to_command_color());
+        assert_eq!(
+            palette.accents[1].text,
+            Rgba::rgb(0, 0, 0).to_command_color()
+        );
     }
 
     #[test]

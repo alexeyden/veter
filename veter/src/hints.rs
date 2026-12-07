@@ -225,9 +225,9 @@ fn scan_candidates(bytes: &[u8], cfg: &HintConfig) -> Vec<Cand> {
     // collisions: spans that overlap without one containing the other,
     // or the same span claimed by two kinds.
     let fragment = |c: &Cand| {
-        cands.iter().any(|d| {
-            d.start <= c.start && c.end <= d.end && d.end - d.start > c.end - c.start
-        })
+        cands
+            .iter()
+            .any(|d| d.start <= c.start && c.end <= d.end && d.end - d.start > c.end - c.start)
     };
     let keep: Vec<bool> = cands.iter().map(|c| !fragment(c)).collect();
     let mut cands: Vec<Cand> = cands
@@ -1320,7 +1320,8 @@ mod tests {
     /// path is part of it — the path is what gets the label.
     #[test]
     fn a_uuid_inside_a_path_loses_to_the_path() {
-        let p = "/tmp/claude-1000/-mnt-dev/4ae016a0-b2ad-4447-98cd-5f14525f438f/scratchpad/ptz_task.md";
+        let p =
+            "/tmp/claude-1000/-mnt-dev/4ae016a0-b2ad-4447-98cd-5f14525f438f/scratchpad/ptz_task.md";
         let h = hints_of(p, 120);
         assert_eq!(h, vec![(HintKind::Path, p.to_string())]);
     }

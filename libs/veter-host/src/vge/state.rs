@@ -1055,6 +1055,22 @@ impl VgeEngine {
         self.marker_scan_floor = self.top_of_live_screen;
     }
 
+    /// Keep alternate-screen elements at their screen rows when a
+    /// resize pushes or pulls rows in the suspended main grid.
+    pub(crate) fn rebase_alternate_screen(&mut self, old_top: i64, new_top: i64) {
+        if old_top == new_top || !self.state.on_alt() {
+            return;
+        }
+        for element in self.state.elements_mut().values_mut() {
+            if element.parent.is_none() {
+                element.anchor_line = element
+                    .anchor_line
+                    .saturating_sub(old_top)
+                    .saturating_add(new_top);
+            }
+        }
+    }
+
     /// Serialize the engine's full state as a binary blob for the VSS
     /// extension's `VgeFragment` payload. Captures both main and
     /// alternate element sets, the shared image / style tables (with
@@ -1378,14 +1394,13 @@ impl VgeEngine {
         // Reply to DSR queries (cursor position is now post-process).
         self.answer_pending_cursor_queries(parser);
 
-        // Scrollback anchoring is only meaningful on the main screen.
-        // vt100 already reports the *main* grid's line origin even
-        // while the alt screen is up, but holding the mirror still
-        // keeps anchors placed on the main screen from drifting under
-        // a resize that happens mid-alt-screen; the delta lands in one
-        // step when the main screen comes back.
+        let top = parser.screen().top_of_live_screen();
+        // Alternate-screen elements are fixed to their screen rows.
+        // Rebase them against vt100's main-grid origin so a later
+        // snapshot restore uses the same origin as live painting.
+        self.rebase_alternate_screen(self.top_of_live_screen, top);
+        self.top_of_live_screen = top;
         if !self.state.on_alt() {
-            self.top_of_live_screen = parser.screen().top_of_live_screen();
             // Before eviction, not after: an element whose old line has
             // just aged out of scrollback is saved by a marker this
             // chunk reprinted, and the whole point of tracking is that
@@ -3893,6 +3908,48 @@ mod tests {
     }
 
     // --- §5.4 alt-screen tests ---
+
+    #[test]
+    fn alt_screen_chrome_stays_at_its_row_across_resize_and_restore() {
+        let mut source = VgeEngine::new((9, 20), 1.0);
+        let mut parser = vt100::Parser::new(6, 20, 100);
+        parser.process(&b"line\r\n".repeat(16));
+        source.after_vt100_process(&mut parser);
+        parser.process(b"\x1b[?1049h");
+        source.after_vt100_process(&mut parser);
+
+        let mut frames = Vec::new();
+        append_command(
+            &mut frames,
+            CMD_CREATE_ELEMENT,
+            1,
+            &create_with_tree("tabbar", (0.0, 0.0), None, None),
+        );
+        source.process_pty_chunk(&build_envelope(&frames));
+        let initial_top = parser.screen().top_of_live_screen();
+        parser.screen_mut().set_size(5, 20);
+        source.after_vt100_process(&mut parser);
+        let resized_top = parser.screen().top_of_live_screen();
+        assert!(resized_top > initial_top);
+        assert_eq!(source.state.elements()["tabbar"].anchor_line, resized_top);
+
+        let mut restored = VgeEngine::new((9, 20), 1.0);
+        let mut receiver = vt100::Parser::new(3, 20, 100);
+        let mut prt = crate::prt::PrtEngine::new();
+        let prt_bytes = prt.binary_snapshot();
+        crate::pipeline::restore(
+            &mut receiver,
+            &mut restored,
+            &mut prt,
+            &parser.screen().binary_snapshot(),
+            &source.binary_snapshot(),
+            &prt_bytes,
+        )
+        .unwrap();
+        let receiver_top = receiver.screen().top_of_live_screen();
+        assert!(receiver_top > resized_top);
+        assert_eq!(restored.state.elements()["tabbar"].anchor_line, receiver_top);
+    }
 
     #[test]
     fn alt_screen_swap_preserves_main_elements() {

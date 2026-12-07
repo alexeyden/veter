@@ -44,12 +44,17 @@ pub fn listen(wake: impl Fn() + Send + 'static) -> io::Result<Listener> {
                 // `vsd adopt` probes liveness by connecting and hanging
                 // up; only a stream that sends a whole request counts.
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                let Ok(request) = Request::read_from(&mut stream) else { continue };
+                let Ok(request) = Request::read_from(&mut stream) else {
+                    continue;
+                };
                 if tx.send(Asked { stream, request }).is_err() {
                     return;
                 }
                 wake();
             }
         })?;
-    Ok(Listener { _guard: guard, requests })
+    Ok(Listener {
+        _guard: guard,
+        requests,
+    })
 }

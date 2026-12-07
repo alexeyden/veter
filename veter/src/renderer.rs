@@ -10,16 +10,16 @@ use crate::theme::{Rgba, Theme};
 use crate::vge;
 use imgref::{Img, ImgRef};
 use parley::{
+    AlignmentOptions, FontContext, LayoutContext,
     layout::{Alignment, Layout, PositionedLayoutItem},
     style::{FontFamily, FontStack, GenericFamily, StyleProperty},
-    AlignmentOptions, FontContext, LayoutContext,
 };
 use rgb::RGBA8;
 use std::borrow::Cow;
 use swash::{
-    scale::{image::Content, Render, ScaleContext, Source, StrikeWith},
-    zeno::Format,
     FontRef, StringId,
+    scale::{Render, ScaleContext, Source, StrikeWith, image::Content},
+    zeno::Format,
 };
 
 const TEXTURE_SIZE: usize = 512;
@@ -155,12 +155,11 @@ pub fn selection_range_from_abs(
     if (anchor_line, anchor_col) == (head_line, head_col) {
         return None;
     }
-    let ((s_line, s_col), (e_line, e_col)) =
-        if (anchor_line, anchor_col) <= (head_line, head_col) {
-            ((anchor_line, anchor_col), (head_line, head_col))
-        } else {
-            ((head_line, head_col), (anchor_line, anchor_col))
-        };
+    let ((s_line, s_col), (e_line, e_col)) = if (anchor_line, anchor_col) <= (head_line, head_col) {
+        ((anchor_line, anchor_col), (head_line, head_col))
+    } else {
+        ((head_line, head_col), (anchor_line, anchor_col))
+    };
     let viewport_top = top_of_live_screen - scrollback as i64;
     let s_row = (s_line - viewport_top) as i32;
     let mut e_row = (e_line - viewport_top) as i32;
@@ -398,15 +397,7 @@ fn straight_underline(
 /// Lay `on`-long marks separated by `off` across `width`, phased on the
 /// absolute x so the pattern lines up across cell boundaries instead of
 /// restarting in each one.
-fn dashes(
-    path: &mut Path,
-    x: f32,
-    y: f32,
-    width: f32,
-    thickness: f32,
-    on: f32,
-    off: f32,
-) {
+fn dashes(path: &mut Path, x: f32, y: f32, width: f32, thickness: f32, on: f32, off: f32) {
     let period = on + off;
     let start = (x / period).floor() * period;
     let mut mark = start;
@@ -423,21 +414,12 @@ fn dashes(
 /// One cell of the squiggle nvim draws under a diagnostic. Sampled
 /// rather than drawn as two arcs so the wave keeps its phase across
 /// cells — the sample positions come off the absolute x.
-fn curly_underline(
-    path: &mut Path,
-    x: f32,
-    y: f32,
-    width: f32,
-    thickness: f32,
-) {
+fn curly_underline(path: &mut Path, x: f32, y: f32, width: f32, thickness: f32) {
     let period = (thickness * 6.0).max(4.0);
     let amplitude = thickness;
     let step = (period / 6.0).max(1.0);
     let mut px = x;
-    let sample = |px: f32| {
-        y + amplitude
-            * (std::f32::consts::TAU * (px / period)).sin()
-    };
+    let sample = |px: f32| y + amplitude * (std::f32::consts::TAU * (px / period)).sin();
     path.move_to(px, sample(px));
     while px < x + width {
         px = (px + step).min(x + width);
@@ -576,7 +558,11 @@ fn try_draw_powerline<T: Renderer>(
     // by the cell edge.
     let (x0, x1) = if thin {
         let i = pen * 0.5;
-        if right { (x + i, x + w - i) } else { (x + w - i, x + i) }
+        if right {
+            (x + i, x + w - i)
+        } else {
+            (x + w - i, x + i)
+        }
     } else if right {
         (x, x + w)
     } else {
@@ -637,7 +623,14 @@ fn try_draw_block_element<T: Renderer>(
         p.rect(rx, ry, rw, rh);
         canvas.fill_path(&p, &Paint::color(color));
     };
-    let shaded = |alpha: u8| Color::rgba((fg.r * 255.0) as u8, (fg.g * 255.0) as u8, (fg.b * 255.0) as u8, alpha);
+    let shaded = |alpha: u8| {
+        Color::rgba(
+            (fg.r * 255.0) as u8,
+            (fg.g * 255.0) as u8,
+            (fg.b * 255.0) as u8,
+            alpha,
+        )
+    };
 
     let cx = x + w * 0.5;
     let cy = y + h * 0.5;
@@ -748,10 +741,22 @@ struct BoxDef {
 }
 
 const fn b(n: Stub, e: Stub, s: Stub, w: Stub) -> BoxDef {
-    BoxDef { n, e, s, w, special: BoxSpecial::None }
+    BoxDef {
+        n,
+        e,
+        s,
+        w,
+        special: BoxSpecial::None,
+    }
 }
 const fn bs(special: BoxSpecial) -> BoxDef {
-    BoxDef { n: Stub::None, e: Stub::None, s: Stub::None, w: Stub::None, special }
+    BoxDef {
+        n: Stub::None,
+        e: Stub::None,
+        s: Stub::None,
+        w: Stub::None,
+        special,
+    }
 }
 
 // Indexed by (codepoint - 0x2500). Comments give the codepoint and
@@ -873,7 +878,13 @@ fn try_draw_box_drawing<T: Renderer>(
             let gap = w / (3.0 * n as f32 - 1.0);
             let dash = gap * 2.0;
             for i in 0..n as usize {
-                fill(canvas, x + i as f32 * (dash + gap), cy - thick * 0.5, dash, thick);
+                fill(
+                    canvas,
+                    x + i as f32 * (dash + gap),
+                    cy - thick * 0.5,
+                    dash,
+                    thick,
+                );
             }
             return true;
         }
@@ -882,7 +893,13 @@ fn try_draw_box_drawing<T: Renderer>(
             let gap = h / (3.0 * n as f32 - 1.0);
             let dash = gap * 2.0;
             for i in 0..n as usize {
-                fill(canvas, cx - thick * 0.5, y + i as f32 * (dash + gap), thick, dash);
+                fill(
+                    canvas,
+                    cx - thick * 0.5,
+                    y + i as f32 * (dash + gap),
+                    thick,
+                    dash,
+                );
             }
             return true;
         }
@@ -1076,7 +1093,11 @@ impl GlyphCache {
             return *cached;
         }
 
-        let mut scaler = scale_cx.builder(font_ref).size(font_size).hint(true).build();
+        let mut scaler = scale_cx
+            .builder(font_ref)
+            .size(font_size)
+            .hint(true)
+            .build();
         let result = self.render_glyph(canvas, &mut scaler, glyph_id);
         self.entries.insert(key, result);
         result
@@ -1779,11 +1800,7 @@ impl TerminalRenderer {
         );
     }
 
-    pub fn new<T: Renderer>(
-        _canvas: &mut Canvas<T>,
-        font_size: f32,
-        font: FontSpec,
-    ) -> Self {
+    pub fn new<T: Renderer>(_canvas: &mut Canvas<T>, font_size: f32, font: FontSpec) -> Self {
         let mut font_cx = FontContext::new();
         let mut layout_cx = LayoutContext::new();
 
@@ -1887,8 +1904,7 @@ impl TerminalRenderer {
     fn grid_styled_faces(&mut self) -> [Option<u16>; 4] {
         if self.styled_faces[0].is_none() {
             for slot in 0..4 {
-                let resolved =
-                    self.resolve_styled_face(slot & 1 != 0, slot & 2 != 0);
+                let resolved = self.resolve_styled_face(slot & 1 != 0, slot & 2 != 0);
                 self.styled_faces[slot] = Some(resolved);
             }
         }
@@ -1901,9 +1917,9 @@ impl TerminalRenderer {
         use parley::style::{FontStyle as PStyle, FontWeight};
 
         let cell = self.cell_metrics();
-        let mut builder =
-            self.layout_cx
-                .ranged_builder(&mut self.font_cx, "m", 1.0, false);
+        let mut builder = self
+            .layout_cx
+            .ranged_builder(&mut self.font_cx, "m", 1.0, false);
         builder.push_default(StyleProperty::Brush(Color::white()));
         let stack: FontStack<'_> = if self.font_family.is_empty() {
             FontStack::from(GenericFamily::Monospace)
@@ -1933,10 +1949,7 @@ impl TerminalRenderer {
             for item in line.items() {
                 if let PositionedLayoutItem::GlyphRun(run_layout) = item {
                     let font = run_layout.run().font();
-                    face = Some((
-                        font.data.as_ref().to_vec(),
-                        font.index as usize,
-                    ));
+                    face = Some((font.data.as_ref().to_vec(), font.index as usize));
                     break 'outer;
                 }
             }
@@ -2048,10 +2061,7 @@ impl TerminalRenderer {
 
     /// Allocate a fresh `GpuImageId` and record the renderer-side
     /// femtovg handle it maps to.
-    pub fn register_gpu_image(
-        &mut self,
-        femto_id: femtovg::ImageId,
-    ) -> crate::vge::GpuImageId {
+    pub fn register_gpu_image(&mut self, femto_id: femtovg::ImageId) -> crate::vge::GpuImageId {
         let gpu = crate::vge::GpuImageId(self.next_gpu_image_id);
         self.next_gpu_image_id += 1;
         self.gpu_image_handles.insert(gpu, femto_id);
@@ -2059,10 +2069,7 @@ impl TerminalRenderer {
     }
 
     /// Look up the femtovg handle for a `GpuImageId`, if registered.
-    pub fn lookup_gpu_image(
-        &self,
-        gpu: crate::vge::GpuImageId,
-    ) -> Option<femtovg::ImageId> {
+    pub fn lookup_gpu_image(&self, gpu: crate::vge::GpuImageId) -> Option<femtovg::ImageId> {
         self.gpu_image_handles.get(&gpu).copied()
     }
 
@@ -2164,7 +2171,16 @@ impl TerminalRenderer {
         scale: f32,
     ) -> TextExtent {
         self.draw_vge_text_selected(
-            canvas, x_px, y_px, text, color, align, font_style, scale, None, &[],
+            canvas,
+            x_px,
+            y_px,
+            text,
+            color,
+            align,
+            font_style,
+            scale,
+            None,
+            &[],
         )
         .extent
     }
@@ -2420,12 +2436,7 @@ impl TerminalRenderer {
                     let data_ref = font.data.as_ref();
                     let font_index = font.index as usize;
                     let font_id =
-                        register_fallback(
-                            &mut self.fallback_fonts,
-                            data_ref,
-                            font_index,
-                            cell,
-                        );
+                        register_fallback(&mut self.fallback_fonts, data_ref, font_index, cell);
 
                     let mut cluster_x = run_layout.offset();
                     for cluster in run.clusters() {
@@ -2545,7 +2556,13 @@ impl TerminalRenderer {
             }
         }
 
-        emit_glyph_batches(canvas, &self.glyph_cache, alpha_batches, color_batches, color);
+        emit_glyph_batches(
+            canvas,
+            &self.glyph_cache,
+            alpha_batches,
+            color_batches,
+            color,
+        );
     }
 
     /// Draw the cells of `screen` into the canvas at the given pixel
@@ -2590,10 +2607,8 @@ impl TerminalRenderer {
         // Only a block cursor is drawn by inverting its cell; a bar or
         // an underline is a rule painted over one, so the cell beneath
         // keeps its own colours.
-        let block_cursor =
-            matches!(cursor_shape, vt100::CursorShape::Block) && cursor_lit;
-        let cursor_cell =
-            |row: u16, col: u16| block_cursor && focused_cursor == Some((row, col));
+        let block_cursor = matches!(cursor_shape, vt100::CursorShape::Block) && cursor_lit;
+        let cursor_cell = |row: u16, col: u16| block_cursor && focused_cursor == Some((row, col));
         // Resolving a styled face borrows the whole renderer, so it has
         // to happen before the primary `FontRef` below pins `font_data`
         // for the rest of the pass. All four go at once on the first
@@ -2709,17 +2724,19 @@ impl TerminalRenderer {
                 let cy = oy_px + row as f32 * self.cell_height;
                 let code = ch as u32;
                 let drawn = if (0x2500..=0x257F).contains(&code) {
-                    try_draw_box_drawing(
-                        canvas, ch, cx, cy, self.cell_width, self.cell_height, fg,
-                    )
+                    try_draw_box_drawing(canvas, ch, cx, cy, self.cell_width, self.cell_height, fg)
                 } else if (0x2580..=0x259F).contains(&code) {
                     try_draw_block_element(
-                        canvas, ch, cx, cy, self.cell_width, self.cell_height, fg,
+                        canvas,
+                        ch,
+                        cx,
+                        cy,
+                        self.cell_width,
+                        self.cell_height,
+                        fg,
                     )
                 } else if (0xE0B0..=0xE0B7).contains(&code) {
-                    try_draw_powerline(
-                        canvas, ch, cx, cy, self.cell_width, self.cell_height, fg,
-                    )
+                    try_draw_powerline(canvas, ch, cx, cy, self.cell_width, self.cell_height, fg)
                 } else {
                     false
                 };
@@ -2731,8 +2748,7 @@ impl TerminalRenderer {
                 // Until these existed, bold was nothing but a brighter
                 // colour and italic was nothing at all.
                 let styled = if cell.bold() || cell.italic() {
-                    styled_faces[usize::from(cell.bold())
-                        | (usize::from(cell.italic()) << 1)]
+                    styled_faces[usize::from(cell.bold()) | (usize::from(cell.italic()) << 1)]
                 } else {
                     None
                 };
@@ -2949,13 +2965,8 @@ impl TerminalRenderer {
                 if cell.blink() && !self.blink_phase {
                     continue;
                 }
-                let (fg, _) = resolve_cell_colors(
-                    cell,
-                    false,
-                    selected(row, col),
-                    palette,
-                    reverse_video,
-                );
+                let (fg, _) =
+                    resolve_cell_colors(cell, false, selected(row, col), palette, reverse_video);
                 let x = ox_px + f32::from(col) * self.cell_width;
                 let y = oy_px + f32::from(row) * self.cell_height;
                 let w = self.cell_width * if cell.is_wide() { 2.0 } else { 1.0 };
@@ -2965,34 +2976,19 @@ impl TerminalRenderer {
                     match style {
                         vt100::UnderlineStyle::Curly => {
                             let path = curls.entry(key).or_default();
-                            curly_underline(
-                                path,
-                                x,
-                                y + underline_y,
-                                w,
-                                thickness,
-                            );
+                            curly_underline(path, x, y + underline_y, w, thickness);
                         }
                         other => {
                             let path = fills.entry(key).or_default();
-                            straight_underline(
-                                path,
-                                other,
-                                x,
-                                y + underline_y,
-                                w,
-                                thickness,
-                            );
+                            straight_underline(path, other, x, y + underline_y, w, thickness);
                         }
                     }
                 }
                 if cell.strikethrough() {
-                    fills.entry(key).or_default().rect(
-                        x,
-                        y + strike_y,
-                        w,
-                        thickness,
-                    );
+                    fills
+                        .entry(key)
+                        .or_default()
+                        .rect(x, y + strike_y, w, thickness);
                 }
                 if cell.overline() {
                     fills.entry(key).or_default().rect(x, y, w, thickness);
@@ -3045,20 +3041,19 @@ impl TerminalRenderer {
         };
         // Search highlights paint on this scope only when the overlay
         // targets the host (remaining_path empty).
-        let host_highlights: Option<Vec<HighlightSpan>> =
-            search_overlay.and_then(|o| {
-                if !o.remaining_path.is_empty() {
-                    return None;
-                }
-                Some(search_highlights_for_viewport(
-                    o.matches,
-                    o.current,
-                    top_of_live_screen,
-                    screen.scrollback(),
-                    rows,
-                    cols,
-                ))
-            });
+        let host_highlights: Option<Vec<HighlightSpan>> = search_overlay.and_then(|o| {
+            if !o.remaining_path.is_empty() {
+                return None;
+            }
+            Some(search_highlights_for_viewport(
+                o.matches,
+                o.current,
+                top_of_live_screen,
+                screen.scrollback(),
+                rows,
+                cols,
+            ))
+        });
         self.draw_screen_at(
             canvas,
             screen,
@@ -3334,8 +3329,7 @@ mod decoration_tests {
                 .collect()
         }
         // Two adjacent 8px cells produce the same marks as one 16px run.
-        let split: Vec<_> =
-            marks(0.0, 8.0).into_iter().chain(marks(8.0, 8.0)).collect();
+        let split: Vec<_> = marks(0.0, 8.0).into_iter().chain(marks(8.0, 8.0)).collect();
         assert_eq!(split, marks(0.0, 16.0));
     }
 }
@@ -3370,7 +3364,10 @@ mod highlight_tests {
             end_line: 3,
             col_end: 12,
         };
-        assert_eq!(project(&[span], 10, 40), vec![(1, 30, 40), (2, 0, 40), (3, 0, 12)]);
+        assert_eq!(
+            project(&[span], 10, 40),
+            vec![(1, 30, 40), (2, 0, 40), (3, 0, 12)]
+        );
     }
 
     /// Scrolled so only the span's tail is on screen: the off-screen rows
@@ -3549,8 +3546,7 @@ mod text_layout_tests {
         let text = "some label";
         for align in [Align::Left, Align::Center, Align::Right] {
             let drawn = tr.layout_vge_text(text, 137.0, align, FontStyle(0), 1.0);
-            let relaid =
-                tr.layout_vge_text(text, drawn.start_x, Align::Left, FontStyle(0), 1.0);
+            let relaid = tr.layout_vge_text(text, drawn.start_x, Align::Left, FontStyle(0), 1.0);
 
             assert!((relaid.start_x - drawn.start_x).abs() < 1e-4, "{align:?}");
             assert!(
@@ -3561,7 +3557,11 @@ mod text_layout_tests {
             // And so every position maps to the same character.
             for i in 0..=20 {
                 let x = drawn.start_x + drawn.total_width * (i as f32 / 20.0);
-                assert_eq!(relaid.byte_offset_at(x), drawn.byte_offset_at(x), "{align:?}");
+                assert_eq!(
+                    relaid.byte_offset_at(x),
+                    drawn.byte_offset_at(x),
+                    "{align:?}"
+                );
             }
         }
     }
@@ -3603,7 +3603,11 @@ mod font_fallback_tests {
         let a = vec![1u8, 2, 3];
         let b = vec![4u8, 5, 6];
 
-        let cell = CellMetrics { width: 9.0, height: 20.0, size: 16.0 };
+        let cell = CellMetrics {
+            width: 9.0,
+            height: 20.0,
+            size: 16.0,
+        };
         assert_eq!(register_fallback(&mut fonts, &a, 0, cell), 1);
         assert_eq!(
             register_fallback(&mut fonts, &a, 0, cell),
@@ -3642,7 +3646,15 @@ mod font_fallback_tests {
         // below, U+E0B8 starts the slanted set, and U+E0A0 is the branch
         // icon, which is not a tiling shape.
         // A one-pixel cell must not panic the pen calculation.
-        assert!(try_draw_powerline(&mut canvas, '\u{e0b1}', 0.0, 0.0, 1.0, 1.0, fg));
+        assert!(try_draw_powerline(
+            &mut canvas,
+            '\u{e0b1}',
+            0.0,
+            0.0,
+            1.0,
+            1.0,
+            fg
+        ));
 
         for code in [0xE0AFu32, 0xE0B8, 0xE0A0] {
             let ch = char::from_u32(code).unwrap();
@@ -3658,7 +3670,11 @@ mod font_fallback_tests {
     #[test]
     fn cell_fit_scales_a_face_into_the_cell() {
         let mut cx = FontContext::new();
-        let cell = CellMetrics { width: 19.2, height: 43.6, size: 32.0 };
+        let cell = CellMetrics {
+            width: 19.2,
+            height: 43.6,
+            size: 32.0,
+        };
         let Some(fam) = cx.collection.family_by_name("Symbols Nerd Font Mono") else {
             eprintln!("skipped: Symbols Nerd Font Mono not installed");
             return;
@@ -3693,7 +3709,11 @@ mod font_fallback_tests {
         let mut map: HashMap<char, Option<ResolvedGlyph>> = HashMap::new();
         let mut pua: Vec<String> = Vec::new();
 
-        let cell = CellMetrics { width: 19.2, height: 43.6, size: 32.0 };
+        let cell = CellMetrics {
+            width: 19.2,
+            height: 43.6,
+            size: 32.0,
+        };
         if glyph_in_family(&mut font_cx, &mut fonts, SYMBOLS, '\u{e0a0}', cell).is_none() {
             eprintln!("skipped: {SYMBOLS} not installed");
             return;

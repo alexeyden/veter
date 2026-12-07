@@ -332,7 +332,7 @@ fn handler_main(
     // dropped.
     let mut outcome = probe::run(&stdin_fd, &stdout_fd, PROBE_TIMEOUT)
         .with_context(|| "running upstream probe")?;
-    let theme_event = apply_probe(&engines, &master_writer_fd, &outcome);
+    apply_probe(&engines, &master_writer_fd, &outcome);
     // Every write to the inner PTY master from this thread goes
     // through the same lock the worker takes; see
     // `EngineState::master_write`.
@@ -340,13 +340,6 @@ fn handler_main(
         let guard = engines.lock().unwrap_or_else(|e| e.into_inner());
         guard.master_write_lock()
     };
-    // Ahead of the typeahead: the client should know what palette it is
-    // on before it acts on anything the user typed during the attach.
-    if !theme_event.is_empty() {
-        let _g = master_write.lock().unwrap_or_else(|e| e.into_inner());
-        write_all_raw(master_writer_fd.as_raw_fd(), &theme_event)
-            .with_context(|| "announcing the renderer's theme")?;
-    }
     if !outcome.typeahead.is_empty() {
         let _g = master_write.lock().unwrap_or_else(|e| e.into_inner());
         write_all_raw(master_writer_fd.as_raw_fd(), &outcome.typeahead)
@@ -469,13 +462,12 @@ fn handler_main(
     {
         outcome.vge = late_vge;
         outcome.prt = late_prt;
-        let theme_event = apply_probe(&engines, &master_writer_fd, &outcome);
-        if !theme_event.is_empty() {
-            let _g = master_write.lock().unwrap_or_else(|e| e.into_inner());
-            write_all_raw(master_writer_fd.as_raw_fd(), &theme_event)
-                .with_context(|| "announcing the renderer's theme")?;
-        }
+        apply_probe(&engines, &master_writer_fd, &outcome);
     }
+
+    // Theme notifications can trigger a full chrome redraw. Send them once,
+    // after the snapshot, so the renderer sees that redraw as live output.
+    let theme_event = apply_theme(&engines, &outcome);
 
     // Step 4: spawn the SIGWINCH watcher so the renderer can resize
     // its window mid-attach. The watcher polls `TIOCGWINSZ` on its
@@ -515,15 +507,22 @@ fn handler_main(
     // so relying on stdin alone left the attach spliced forever and the
     // `attached` flag stuck at `true`, refusing every re-attach.
     let mut input = InputState::new();
-    let result = splice_input(
-        &stdin_fd,
-        &master_writer_fd,
-        shutdown_read,
-        ipc_socket.as_fd(),
-        &master_write,
-        &mut input,
-        sequence_id,
-    );
+    let result = (|| {
+        if !theme_event.is_empty() {
+            let _g = master_write.lock().unwrap_or_else(|e| e.into_inner());
+            write_all_raw(master_writer_fd.as_raw_fd(), &theme_event)
+                .with_context(|| "announcing the renderer's theme")?;
+        }
+        splice_input(
+            &stdin_fd,
+            &master_writer_fd,
+            shutdown_read,
+            ipc_socket.as_fd(),
+            &master_write,
+            &mut input,
+            sequence_id,
+        )
+    })();
 
     // Step 7: detach — clear the renderer-stdout fd and shutdown pipe
     // on engines so the worker stops writing / signaling, then emit a
@@ -765,14 +764,11 @@ fn winsize_main(
 /// its redraw bytes arrive before the snapshot is serialized, so the
 /// snapshot reflects the renderer's actual grid (modulo whatever
 /// races the inner program loses to our `engines.lock()`).
-/// Returns bytes the caller must write to the inner PTY master — the
-/// theme announcement, when the attaching renderer brought a palette.
-/// Empty otherwise.
 fn apply_probe(
     engines: &Arc<Mutex<EngineState>>,
     master_writer_fd: &OwnedFd,
     outcome: &probe::ProbeOutcome,
-) -> Vec<u8> {
+) {
     let mut guard = engines.lock().unwrap_or_else(|e| e.into_inner());
 
     if let Some(ws) = outcome.winsize {
@@ -788,68 +784,39 @@ fn apply_probe(
         guard.vge.set_dimensions(cell_px, vge.scale_factor);
         guard.prt.set_metrics(cell_px, vge.scale_factor);
     }
+}
+
+fn apply_theme(
+    engines: &Arc<Mutex<EngineState>>,
+    outcome: &probe::ProbeOutcome,
+) -> Vec<u8> {
     let Some(palette) = outcome.prt.as_ref().and_then(accent_palette) else {
         return Vec::new();
     };
-    // §7.3 — the daemon paints nothing, so it has no palette of its
-    // own; it borrows the attached renderer's, the same way it borrows
-    // its cell metrics, and keeps it after a detach so a client started
-    // in a detached session still gets a themed accent.
+    let mut guard = engines.lock().unwrap_or_else(|e| e.into_inner());
     guard.vge.seed_host_styles(palette.clone(), 0);
-    guard.prt.set_host_palette(palette.clone());
-
-    // Announce it to the session's client (§8.13).
-    //
-    // This has to be written from here rather than left to the worker,
-    // and it is the one piece of PRT output the daemon emits while a
-    // renderer is attached. The suppression it steps around exists
-    // because the renderer runs the same commands off the forwarded
-    // chunk and answers them itself — a rule about *replies*, which
-    // carry a request id that would then be answered twice. An
-    // unsolicited event answers nothing, and the renderer emits none of
-    // these: its palette is set once at startup, before the session's
-    // client exists, so nothing on its side ever changes.
-    //
-    // Which is also why the client needs telling at all. Reattaching
-    // does not change any palette — it swaps in a renderer that may
-    // have a *different* one, and the client is a long-lived process
-    // still holding the colours it read from whichever renderer it
-    // probed first.
-    //
-    // Only to a client that speaks PRT, though. A session's inner
-    // program is whatever the user asked for, and for `vsd new` with no
-    // argv that is their shell: an envelope written to it is *typed* at
-    // it, and zsh reads `ESC _` as insert-last-word, so the palette
-    // arrives as the previous command's last word followed by the
-    // event's raw bytes on the command line. Every attach did this to a
-    // session running a plain shell. Nothing is lost by staying quiet —
-    // a client that starts later probes, and the probe response carries
-    // the palette (§10) — and a `vmux` already running has long since
-    // spoken, so the case this event exists for still gets it.
-    if !guard.prt.client_spoke() {
-        return Vec::new();
-    }
-    theme_announcement(&palette)
+    guard.prt.set_host_palette(palette);
+    guard.prt.host_theme_change()
 }
 
-/// One `HostThemeChanged` event (§8.13) as a host→client envelope, for
-/// the session's client to read off its own stdin. Empty when the
-/// palette has no accent to report, since the event's whole payload is
-/// the palette.
-fn theme_announcement(palette: &veter_host::vge::HostThemePalette) -> Vec<u8> {
-    // Depth 0: the session's client is the top-level one.
-    let Some(theme) = palette.to_wire(0) else {
-        return Vec::new();
-    };
-    let body = prt_protocol::envelope::host_theme_changed_body("", &theme);
-    let mut frames = Vec::new();
-    prt_protocol::envelope::append_frame(
-        &mut frames,
-        prt_protocol::frame::EVT_HOST_THEME_CHANGED,
-        0,
-        &body,
-    );
-    prt_protocol::envelope::wrap_t2c_envelope(&frames)
+#[cfg(test)]
+fn portal_manager_start() -> Vec<u8> {
+    use prt_protocol::command::{AnchorMode, Command, CreatePortalBody};
+    prt_protocol::encode::build_envelope(&[(
+        Command::CreatePortal(CreatePortalBody {
+            id: "pane".into(),
+            size_w: 10,
+            size_h: 5,
+            scrollback_lines: 0,
+            origin_x: 0,
+            origin_y: 0,
+            anchor_mode: AnchorMode::Live,
+            is_visible: true,
+            draw_order: 0,
+            flags: 0,
+        }),
+        1,
+    )])
 }
 
 #[cfg(test)]
@@ -892,7 +859,10 @@ mod theme_announcement_tests {
             style_options: vec![("aero.glass".into(), "0.5".into())],
         };
 
-        let bytes = theme_announcement(&palette);
+        let mut engine = veter_host::prt::PrtEngine::new();
+        engine.process_pty_chunk_full(&portal_manager_start());
+        engine.set_host_palette(palette);
+        let bytes = engine.host_theme_change();
         let mut apc = prt_protocol::apc::ApcStream::with_marker(*MARKER_T2C);
         let payload = apc
             .feed(&bytes)
@@ -926,9 +896,13 @@ mod theme_announcement_tests {
     /// colours rather than being told about a palette that isn't there.
     #[test]
     fn an_empty_palette_announces_nothing() {
-        assert!(
-            theme_announcement(&veter_host::vge::HostThemePalette::default()).is_empty()
-        );
+        let mut engine = veter_host::prt::PrtEngine::new();
+        let probe = prt_protocol::encode::build_envelope(&[(
+            prt_protocol::command::Command::Probe,
+             1,
+        )]);
+        engine.process_pty_chunk_full(&probe);
+        assert!(engine.host_theme_change().is_empty());
     }
 }
 
@@ -1837,40 +1811,19 @@ mod tests {
         }
     }
 
-    /// The attach-time corruption: `vsd new laptop` runs a shell, and
-    /// every attach wrote a `HostThemeChanged` event into it. zsh reads
-    /// `ESC _` as insert-last-word, so the prompt grew the previous
-    /// command's last word and then the event's bytes. The palette is
-    /// still seeded here — a client that starts later reads it off the
-    /// probe response — and a client that has spoken PRT still hears
-    /// about it, which is the reattach case the event exists for.
     #[test]
-    fn the_theme_is_announced_only_to_a_client_that_speaks_prt() {
+    fn the_theme_is_announced_only_to_a_portal_manager() {
         use crate::engines::EngineState;
 
         let engines = Arc::new(Mutex::new(EngineState::new("t".into())));
-        let (_read, write) = nix::unistd::pipe().expect("pipe");
         let outcome = themed_outcome();
 
-        assert!(
-            apply_probe(&engines, &write, &outcome).is_empty(),
-            "a plain shell was sent a PRT event"
-        );
-
-        // The session's client probes, the way `vmux` does at startup.
-        let probe_cmd = prt_protocol::encode::build_envelope(&[(
-            prt_protocol::command::Command::Probe,
-            1,
-        )]);
+        assert!(apply_theme(&engines, &outcome).is_empty());
         engines
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .process_chunk(&probe_cmd);
-
-        assert!(
-            !apply_probe(&engines, &write, &outcome).is_empty(),
-            "a PRT client was left holding the old palette"
-        );
+            .process_chunk(&portal_manager_start());
+        assert!(!apply_theme(&engines, &outcome).is_empty());
     }
 
     #[test]

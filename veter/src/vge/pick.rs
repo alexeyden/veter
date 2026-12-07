@@ -220,23 +220,59 @@ impl PickItem {
     }
 }
 
-/// What a VGE selection covers.
+/// One contiguous covered span of a text selection, inside one
+/// `DrawText` command.
+///
+/// Segments are kept in reading order (top band first, leftmost run
+/// first within a band), so copying is a straight walk; each segment's
+/// own coordinates let the render walk find the command that carries it
+/// the moment it paints, with no second geometry lookup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VgeSelSeg {
+    pub creation_seq: u64,
+    pub cmd_index: u32,
+    /// Byte offsets into the run's text, low end first. A segment with
+    /// `start == end` covers no characters and is skipped when joining.
+    pub start: usize,
+    pub end: usize,
+    /// A line break belongs between this segment's text and the one
+    /// before it — decided once at coverage time from the frame's
+    /// geometry (the two runs do not share a visual line), so copying
+    /// never has to re-derive it. Runs that share a line concatenate;
+    /// runs on different lines get `\n`.
+    pub newline_before: bool,
+}
+
+/// A position inside the reading order: the run it lands in, plus a
+/// byte offset within that run (`0` is "before the first character",
+/// the run's length is "after the last"). Presses and pointers both
+/// resolve to these; selection coverage is the span between two.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VgeSelPoint {
+    pub creation_seq: u64,
+    pub cmd_index: u32,
+    pub byte: usize,
+}
+
+/// What a VGE selection covers.
+#[derive(Clone, Debug)]
 pub enum VgeSelKind {
-    /// A range of characters inside one `DrawText` run. `anchor` is
-    /// where the drag started and does not move; `head` follows the
-    /// pointer, so `head < anchor` for a right-to-left drag. Both are
-    /// byte offsets into the run's text.
+    /// A span of text across one or more `DrawText` runs within one
+    /// scope — [`PickList::extend_text_selection`] rebuilds it from the
+    /// pointer on every motion, so a drag through a document's wrapped
+    /// lines covers them continuously instead of dying at the first run
+    /// boundary. `anchor` is where the press landed and never moves;
+    /// `segments` is the current coverage in reading order.
     Text {
-        anchor: usize,
-        head: usize,
+        anchor: VgeSelPoint,
+        segments: Vec<VgeSelSeg>,
         /// True while the button is still down.
         dragging: bool,
     },
     /// A whole `DrawImage`. There is nothing finer to select: the
     /// target rect is one drawable, and cropping it further is the
     /// client's job through `source_rect_px` (§7.5).
-    Image,
+    Image { creation_seq: u64, cmd_index: u32 },
 }
 
 /// One hint mode span inside a `DrawText` run.
@@ -261,7 +297,7 @@ pub struct VgeHintMark {
 impl VgeHintMark {
     /// Does this mark live in the command identified by these
     /// coordinates? The render walk asks this of each painted command,
-    /// the same way [`VgeSelection::targets`] decides which run carries
+    /// the same way [`VgeSelection::segment_at`] decides which run carries
     /// the selection highlight.
     pub fn targets(
         &self,
@@ -277,25 +313,27 @@ impl VgeHintMark {
     }
 }
 
-/// The user's selection inside VGE content — at most one, of one kind,
-/// in one draw command.
+/// The user's selection inside VGE content — at most one, of one kind.
 ///
-/// Text selection is confined to a single run: VGE text floats free of
-/// the grid, so there is no defined reading order between two runs, nor
-/// between a run and the grid rows beneath it. One run is a filename, a
-/// label, a pane title — which is what there is to copy.
+/// A text selection is a span across runs: the protocol itself defines
+/// no reading order between two `DrawText` runs (§14 says elements float
+/// free of the grid and of each other), so ordering is *derived from
+/// what the frame painted* — visual line bands clustered from device
+/// geometry, runs left-to-right within a band. That is enough for the
+/// documents clients actually draw (a wrapped paragraph's lines sit one
+/// row-band apart) to feel like ordinary text selection; it is still
+/// confined to one scope, because there is no order to derive across
+/// portal layers or against the grid underneath.
 ///
-/// The command is addressed the same way a [`PickItem`] is, except the
+/// The commands are addressed the same way a [`PickItem`] is, except the
 /// portal path is owned: this outlives the frame that created it, and
 /// the interned path ids do not.
 #[derive(Clone, Debug)]
 pub struct VgeSelection {
-    /// Portal path from the host root down to the scope the command was
-    /// drawn in. Empty = the host scope.
+    /// Portal path from the host root down to the scope every run in
+    /// this selection was drawn in. Empty = the host scope.
     pub path: Vec<String>,
     pub on_alt: bool,
-    pub creation_seq: u64,
-    pub cmd_index: u32,
     pub kind: VgeSelKind,
     /// What hint mode recognised the selected text as, when this
     /// selection came from a hint label; `None` for a pointer
@@ -306,22 +344,52 @@ pub struct VgeSelection {
 }
 
 impl VgeSelection {
-    /// The selected byte range of a text selection, low end first.
-    pub fn text_range(&self) -> Option<(usize, usize)> {
-        match self.kind {
-            VgeSelKind::Text { anchor, head, .. } => Some(if anchor <= head {
-                (anchor, head)
-            } else {
-                (head, anchor)
-            }),
-            VgeSelKind::Image => None,
+    /// The covered spans of a text selection, in reading order; empty
+    /// for an image selection.
+    pub fn segments(&self) -> &[VgeSelSeg] {
+        match &self.kind {
+            VgeSelKind::Text { segments, .. } => segments,
+            VgeSelKind::Image { .. } => &[],
+        }
+    }
+
+    /// Where the press landed. `None` for an image selection.
+    pub fn anchor(&self) -> Option<&VgeSelPoint> {
+        match &self.kind {
+            VgeSelKind::Text { anchor, .. } => Some(anchor),
+            VgeSelKind::Image { .. } => None,
         }
     }
 
     /// True for a text selection that covers no characters — a drag
     /// that hasn't moved yet. Images are never empty.
     pub fn is_empty(&self) -> bool {
-        matches!(self.kind, VgeSelKind::Text { anchor, head, .. } if anchor == head)
+        match &self.kind {
+            VgeSelKind::Text { segments, .. } => segments.iter().all(|s| s.start == s.end),
+            VgeSelKind::Image { .. } => false,
+        }
+    }
+
+    /// Validate a text selection against live state. Before the first
+    /// pointer motion there are no coverage segments yet, so the anchor
+    /// itself is the run whose continued existence must be checked.
+    pub fn text_is_live(
+        &self,
+        mut segment_is_live: impl FnMut(&VgeSelSeg) -> bool,
+    ) -> bool {
+        match &self.kind {
+            VgeSelKind::Text {
+                anchor, segments, ..
+            } if segments.is_empty() => segment_is_live(&VgeSelSeg {
+                creation_seq: anchor.creation_seq,
+                cmd_index: anchor.cmd_index,
+                start: anchor.byte,
+                end: anchor.byte,
+                newline_before: false,
+            }),
+            VgeSelKind::Text { segments, .. } => segments.iter().all(segment_is_live),
+            VgeSelKind::Image { .. } => false,
+        }
     }
 
     pub fn is_dragging(&self) -> bool {
@@ -329,31 +397,29 @@ impl VgeSelection {
     }
 
     pub fn is_image(&self) -> bool {
-        matches!(self.kind, VgeSelKind::Image)
+        matches!(self.kind, VgeSelKind::Image { .. })
     }
 
-    /// The [`PickKind`] this selection can legally live in.
-    fn wants(&self) -> fn(&PickKind) -> bool {
-        match self.kind {
-            VgeSelKind::Text { .. } => |k| matches!(k, PickKind::Text { .. }),
-            VgeSelKind::Image => |k| matches!(k, PickKind::Image),
-        }
-    }
-
-    /// Does this selection live in the command identified by these
-    /// coordinates? Used by the render walk to decide whether the
-    /// command it is about to paint carries the highlight.
-    pub fn targets(
+    /// The segment covering the command identified by these coordinates,
+    /// if any. Used by the render walk to decide whether the command it
+    /// is about to paint carries the highlight — a drag can cover many
+    /// runs, but each command is carried by at most one segment.
+    pub fn segment_at(
         &self,
         path: &[String],
         on_alt: bool,
         creation_seq: u64,
         cmd_index: u32,
-    ) -> bool {
-        self.on_alt == on_alt
-            && self.creation_seq == creation_seq
-            && self.cmd_index == cmd_index
-            && self.path == path
+    ) -> Option<&VgeSelSeg> {
+        if !self.on_alt == on_alt || self.path != path {
+            return None;
+        }
+        match &self.kind {
+            VgeSelKind::Text { segments, .. } => segments
+                .iter()
+                .find(|s| s.creation_seq == creation_seq && s.cmd_index == cmd_index),
+            VgeSelKind::Image { .. } => None,
+        }
     }
 }
 
@@ -426,7 +492,9 @@ impl PickList {
 
     /// The character boundaries recorded for a text item.
     pub fn stops(&self, id: u32) -> &[(u32, f32)] {
-        self.text_stops.get(id as usize).map_or(&[], |v| v.as_slice())
+        self.text_stops
+            .get(id as usize)
+            .map_or(&[], |v| v.as_slice())
     }
 
     /// Intern a portal path, returning its id. Called once per portal
@@ -451,7 +519,9 @@ impl PickList {
 
     /// The portal path an item was drawn under. Empty = host scope.
     pub fn path(&self, path_id: u16) -> &[String] {
-        self.paths.get(path_id as usize).map_or(&[], |p| p.as_slice())
+        self.paths
+            .get(path_id as usize)
+            .map_or(&[], |p| p.as_slice())
     }
 
     /// Where an interned scope's cell (0, 0) sits in device pixels, if
@@ -511,21 +581,89 @@ impl PickList {
         self.hit_matching(px, py, |_| true)
     }
 
-    /// Find the item a live selection is anchored to in *this* frame's
-    /// index. The run may have moved (scrolled, re-laid-out) since the
-    /// selection was made, so a drag re-locates it rather than reusing
-    /// stale geometry. `None` once the run stops being drawn.
-    pub fn find(&self, sel: &VgeSelection) -> Option<&PickItem> {
-        let wants = sel.wants();
-        self.items.iter().find(|item| {
-            wants(&item.kind)
-                && sel.targets(
-                    self.path(item.loc.path_id),
-                    item.loc.on_alt,
-                    item.loc.creation_seq,
-                    item.loc.cmd_index,
-                )
-        })
+    /// The insertion byte offset closest to a local-x position inside
+    /// a run, from the boundaries the draw itself measured — the same
+    /// nearest-boundary rule [`crate::renderer::TextLayout::byte_offset_at`]
+    /// uses as its caret (a click on the left half of a glyph lands
+    /// before it, on the right half after it), computed from the interned
+    /// stops so no second measurement can drift from what was painted.
+    pub fn insert_offset(&self, item: &PickItem, rel_x: f32) -> Option<usize> {
+        match item.kind {
+            PickKind::Text { stops, .. } => {
+                let s = self.stops(stops);
+                if s.is_empty() {
+                    return None;
+                }
+                let mut best = s[0].0 as usize;
+                let mut best_dist = f32::INFINITY;
+                for &(off, x) in s {
+                    let dist = (x - rel_x).abs();
+                    if dist < best_dist {
+                        best_dist = dist;
+                        best = off as usize;
+                    } else if dist > best_dist {
+                        // `stops` ascend in x, so the distance is
+                        // unimodal; equal distances are not a stop point,
+                        // a zero-advance character can repeat an x.
+                        break;
+                    }
+                }
+                Some(best)
+            }
+            PickKind::Image => None,
+        }
+    }
+
+    /// Rebuild the text coverage of a drag as it moves: from the run and
+    /// byte offset the press committed (`anchor_*`) and the current
+    /// pointer position in device pixels, return the spans between them
+    /// in reading order — or `None` when the anchor run stopped being
+    /// painted this frame (the caller keeps the old coverage; live-state
+    /// validation eventually retires the selection).
+    ///
+    /// Ordering is derived from geometry, since the protocol defines no
+    /// reading order between runs (§14): text items in this scope are
+    /// clustered into visual line bands — two runs share a band when
+    /// their device boxes overlap vertically by at least half of the
+    /// shorter one's height — bands run top to bottom, runs left to
+    /// right within a band. Clients whose rows stack one band-height
+    /// apart (vmd does; so do wrapped-paragraph renderers) get exactly
+    /// the line-by-line reading order their layout implies; a client
+    /// that stacks glyphs arbitrarily gets whatever its geometry says,
+    /// which is the honest answer to "what order are these runs in".
+    ///
+    /// A pointer inside a run lands on its exact insertion offset. One
+    /// that isn't — margins, gaps between lines, space past the ends of
+    /// the frame — resolves to the nearest edge it can mean: inside a
+    /// band, the closest run edge by x (ties fall forward along travel,
+    /// so a drag keeps extending instead of snapping back); in a vertical
+    /// gap, the end of the band above when moving down or the start of
+    /// the band below when moving up, which never truncates a line and
+    /// matches what dragging "through" blank space should mean. All of
+    /// it is an approximation by construction — the index only knows
+    /// what was painted this frame.
+    pub fn extend_text_selection(
+        &self,
+        path: &[String],
+        on_alt: bool,
+        anchor_seq: u64,
+        anchor_cmd: u32,
+        anchor_byte: usize,
+        px: f32,
+        py: f32,
+    ) -> Option<Vec<VgeSelSeg>> {
+        let walk = self.text_walk(path, on_alt);
+        let i_anchor = walk.iter().position(|r| {
+            r.item.loc.creation_seq == anchor_seq && r.item.loc.cmd_index == anchor_cmd
+        })?;
+        let a = &walk[i_anchor];
+        // Travel direction decides the ambiguous gap cases: primarily
+        // vertical (a drag moves down or up through lines), horizontally
+        // only as a fallback.
+        let forward =
+            py - a.center().1 > 1.0 || ((py - a.center().1).abs() <= 1.0 && px >= a.center().0);
+        let head = self.head_slot(&walk, px, py, forward)?;
+        Some(cover(&walk, (i_anchor, anchor_byte.min(a.byte_len)), head))
     }
 
     /// Answer a VGE `QueryHit` (§15) for one scope.
@@ -555,11 +693,9 @@ impl PickList {
             .position(|p| p.len() == scope.len() && p.iter().zip(scope).all(|(a, b)| a == b))?
             as u16;
         let (ox, oy) = *self.path_origins.get(path_id as usize)?;
-        let hit = self.hit_matching(
-            ox + x_cells * cell_w,
-            oy + y_cells * cell_h,
-            |i| i.loc.path_id == path_id,
-        )?;
+        let hit = self.hit_matching(ox + x_cells * cell_w, oy + y_cells * cell_h, |i| {
+            i.loc.path_id == path_id
+        })?;
         Some(veter_host::vge::state::RawHit {
             creation_seq: hit.item.loc.creation_seq,
             command_index: hit.item.loc.cmd_index,
@@ -603,6 +739,270 @@ impl PickList {
     }
 }
 
+impl PickList {
+    /// This frame's painted text runs inside one scope, in reading
+    /// order (see [`Self::extend_text_selection`]), with the device box
+    /// and line-band index each run occupies.
+    fn text_walk<'a>(&'a self, path: &[String], on_alt: bool) -> Vec<WalkRun<'a>> {
+        let mut runs: Vec<WalkRun> = vec![];
+        for (paint_index, item) in self.items.iter().enumerate() {
+            if item.loc.on_alt != on_alt || self.path(item.loc.path_id) != path {
+                continue;
+            }
+            let PickKind::Text { byte_len, .. } = item.kind else {
+                continue;
+            };
+            let rect = item.local.transformed_bounds(&item.to_device);
+            if rect.is_empty() {
+                continue;
+            }
+            runs.push(WalkRun {
+                item,
+                byte_len: byte_len as usize,
+                rect,
+                band: 0,
+                paint_index: paint_index as u32,
+            });
+        }
+        if runs.is_empty() {
+            return runs;
+        }
+
+        // Cluster into bands. Sorting by top edge and comparing each run
+        // with the last member of its band merges runs that share a
+        // visual line — aligned baselines overlap completely, adjacent
+        // rows do not — while chaining tolerant enough for a tall glyph
+        // box to span several short ones beside it.
+        let mut y_order: Vec<usize> = (0..runs.len()).collect();
+        y_order.sort_by(|&a, &b| {
+            runs[a]
+                .rect
+                .y
+                .partial_cmp(&runs[b].rect.y)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        let mut groups: Vec<(
+            f32,   /*band top*/
+            usize, /*last member*/
+            Vec<usize>,
+        )> = vec![];
+        for &i in &y_order {
+            if let Some((_, last_i, members)) = groups.last_mut() {
+                let a = runs[i].rect;
+                let b = runs[*last_i].rect;
+                let overlap = ((a.y + a.h).min(b.y + b.h) - a.y.max(b.y)).max(0.0);
+                let min_h = a.h.min(b.h);
+                if overlap >= 0.5 * min_h {
+                    members.push(i);
+                    continue;
+                }
+            }
+            groups.push((runs[i].rect.y, i, vec![i]));
+        }
+
+        // Bands run top to bottom; runs within a band left to right.
+        let mut order_by_top: Vec<usize> = (0..groups.len()).collect();
+        order_by_top.sort_by(|&a, &b| {
+            groups[a]
+                .0
+                .partial_cmp(&groups[b].0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+
+        let mut walk: Vec<WalkRun> = vec![];
+        for (band, &gi) in order_by_top.iter().enumerate() {
+            let members = std::mem::take(&mut groups[gi].2);
+            let mut members = members;
+            members.sort_by(|&a, &b| {
+                runs[a]
+                    .rect
+                    .x
+                    .partial_cmp(&runs[b].rect.x)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            for i in members {
+                let mut r = runs[i];
+                r.band = band;
+                walk.push(r);
+            }
+        }
+        walk
+    }
+}
+
+impl PickList {
+    /// Where the pointer lands as a reading-order slot: inside a run,
+    /// its exact insertion offset; otherwise the nearest edge it can
+    /// mean — see [`Self::extend_text_selection`] for the full rule set.
+    fn head_slot(
+        &self,
+        walk: &[WalkRun],
+        px: f32,
+        py: f32,
+        forward: bool,
+    ) -> Option<(usize, usize)> {
+        // Inside a run first: an overlapping box resolves to the one
+        // drawn on top, the way a visual pick would.
+        let mut best: Option<(usize, usize, u32)> = None;
+        for (wi, r) in walk.iter().enumerate() {
+            let Some((lx, ly)) = r.item.local_point_unclipped(px, py) else {
+                continue;
+            };
+            if !r.item.local.contains(lx, ly) {
+                continue;
+            }
+            let Some(off) = self.insert_offset(r.item, lx - r.item.local.x) else {
+                continue;
+            };
+            match best {
+                Some((_, _, pi)) if pi >= r.paint_index => {}
+                _ => best = Some((wi, off, r.paint_index)),
+            }
+        }
+        if let Some((wi, off, _)) = best {
+            return Some((wi, off));
+        }
+
+        // Vertical extent of each band (contiguous runs in walk order).
+        let mut spans: Vec<(usize, f32, f32, usize, usize)> = vec![];
+        for (wi, r) in walk.iter().enumerate() {
+            if let Some((b, y0, y1, _, last)) = spans.last_mut() {
+                if *b == r.band {
+                    *y0 = (*y0).min(r.rect.y);
+                    *y1 = (*y1).max(r.rect.y + r.rect.h);
+                    *last = wi;
+                    continue;
+                }
+            }
+            spans.push((r.band, r.rect.y, r.rect.y + r.rect.h, wi, wi));
+        }
+
+        // A band the pointer is vertically inside: resolve horizontally,
+        // to the closest run edge (ties fall forward along travel, so a
+        // drag keeps extending instead of snapping back).
+        if spans.iter().any(|s| py >= s.1 && py < s.2) {
+            let band = spans
+                .iter()
+                .filter(|s| py >= s.1 && py < s.2)
+                .min_by_key(|s| ((s.1 + s.2) / 2.0 - py).abs().to_bits())
+                .map(|s| s.0)?;
+            let mut best_edge: Option<(f32, usize, usize)> = None;
+            for (wi, r) in walk.iter().enumerate() {
+                if r.band != band {
+                    continue;
+                }
+                for (x, byte) in [(r.rect.x, 0usize), (r.rect.x + r.rect.w, r.byte_len)] {
+                    let d = (px - x).abs();
+                    match best_edge {
+                        Some((bd, bwi, bbyte)) => {
+                            if d < bd - 1e-4
+                                || ((d <= bd + 1e-4)
+                                    && forward
+                                    && (wi > bwi || (wi == bwi && byte > bbyte)))
+                            {
+                                best_edge = Some((d, wi, byte));
+                            }
+                        }
+                        None => best_edge = Some((d, wi, byte)),
+                    }
+                }
+            }
+            return best_edge.map(|(_, wi, byte)| (wi, byte));
+        }
+
+        // Past everything: above the frame starts before the first run;
+        // below it ends after the last.
+        let Some(first) = spans.first() else {
+            return None;
+        };
+        if py < first.1 {
+            return Some((first.3, 0));
+        }
+        let Some(last) = spans.last() else {
+            return None;
+        };
+        if py >= last.2 {
+            return Some((last.4, walk[last.4].byte_len));
+        }
+
+        // A vertical gap between bands: moving down takes the end of the
+        // band above (everything passed is covered), moving up the start
+        // of the band below. Both are run boundaries, so neither can
+        // truncate a line however the drag arrived here.
+        let mut upper: Option<&(usize, f32, f32, usize, usize)> = None;
+        let mut lower: Option<&(usize, f32, f32, usize, usize)> = None;
+        for s in &spans {
+            if s.2 <= py && upper.map_or(true, |u| s.2 > u.2) {
+                upper = Some(s);
+            }
+            if s.1 >= py && lower.map_or(true, |l| s.1 < l.1) {
+                lower = Some(s);
+            }
+        }
+        if forward {
+            let up = upper?;
+            Some((up.4, walk[up.4].byte_len))
+        } else {
+            let lo = lower?;
+            Some((lo.3, 0))
+        }
+    }
+}
+
+/// The spans between two reading-order slots — the anchor's and the
+/// pointer's — assembled in reading order. Coverage is direction-
+/// agnostic: what matters is only where the two land, so a drag started
+/// low and pulled up produces exactly the same span as one started high
+/// and pushed down, with each endpoint cut at its own slot's byte.
+fn cover(walk: &[WalkRun], anchor: (usize, usize), head: (usize, usize)) -> Vec<VgeSelSeg> {
+    let (lo, hi) = if anchor.0 <= head.0 {
+        (anchor, head)
+    } else {
+        (head, anchor)
+    };
+    let mut segs = Vec::with_capacity(hi.0 - lo.0 + 1);
+    for k in lo.0..=hi.0 {
+        let r = &walk[k];
+        let start = if k == lo.0 { lo.1.min(r.byte_len) } else { 0 };
+        let end = if k == hi.0 {
+            hi.1.min(r.byte_len)
+        } else {
+            r.byte_len
+        };
+        segs.push(VgeSelSeg {
+            creation_seq: r.item.loc.creation_seq,
+            cmd_index: r.item.loc.cmd_index,
+            start: start.min(end),
+            end: start.max(end),
+            newline_before: k > lo.0 && walk[k - 1].band != r.band,
+        });
+    }
+    segs
+}
+
+/// One painted text run as the reading-order walk sees it.
+#[derive(Clone, Copy)]
+struct WalkRun<'a> {
+    item: &'a PickItem,
+    byte_len: usize,
+    /// Its box in device pixels.
+    rect: PickRect,
+    /// Index of the line band it was clustered into; bands are top-down.
+    band: usize,
+    /// Position in paint order, so an overlapping box resolves to the
+    /// run actually on top the way a visual pick would.
+    paint_index: u32,
+}
+
+impl<'a> WalkRun<'a> {
+    fn center(&self) -> (f32, f32) {
+        (
+            self.rect.x + self.rect.w / 2.0,
+            self.rect.y + self.rect.h / 2.0,
+        )
+    }
+}
+
 /// The x offset (from the run's `start_x`) of a byte offset, from the
 /// boundaries a draw measured.
 ///
@@ -612,10 +1012,7 @@ impl PickList {
 /// [`crate::renderer::TextLayout::x_of_byte`] does.
 pub fn stop_x_for_byte(stops: &[(u32, f32)], byte: usize) -> Option<f32> {
     let byte = u32::try_from(byte).ok()?;
-    stops
-        .iter()
-        .find(|(off, _)| *off >= byte)
-        .map(|(_, x)| *x)
+    stops.iter().find(|(off, _)| *off >= byte).map(|(_, x)| *x)
 }
 
 /// The byte range of the character `rel` device pixels into a run,
@@ -872,11 +1269,20 @@ mod tests {
 
         assert_eq!(list.items_in_path(&[]).count(), 1);
         assert_eq!(list.items_in_path(&["pane1".to_string()]).count(), 1);
-        assert_eq!(list.path_origin(&["pane1".to_string()]), Some((100.0, 20.0)));
-        assert!(list.find_text(&["pane1".to_string()], false, 4, 0).is_some());
+        assert_eq!(
+            list.path_origin(&["pane1".to_string()]),
+            Some((100.0, 20.0))
+        );
+        assert!(
+            list.find_text(&["pane1".to_string()], false, 4, 0)
+                .is_some()
+        );
         assert!(list.find_text(&[], false, 4, 0).is_some());
         // A scope or screen the run was not painted under is a miss.
-        assert!(list.find_text(&["pane2".to_string()], false, 4, 0).is_none());
+        assert!(
+            list.find_text(&["pane2".to_string()], false, 4, 0)
+                .is_none()
+        );
         assert!(list.find_text(&[], true, 4, 0).is_none());
     }
 
@@ -910,14 +1316,23 @@ mod tests {
     }
 
     fn selection(path: &[&str], seq: u64, anchor: usize, head: usize) -> VgeSelection {
+        let (start, end) = (anchor.min(head), anchor.max(head));
         VgeSelection {
             path: path.iter().map(|s| s.to_string()).collect(),
             on_alt: false,
-            creation_seq: seq,
-            cmd_index: 0,
             kind: VgeSelKind::Text {
-                anchor,
-                head,
+                anchor: VgeSelPoint {
+                    creation_seq: seq,
+                    cmd_index: 0,
+                    byte: start,
+                },
+                segments: vec![VgeSelSeg {
+                    creation_seq: seq,
+                    cmd_index: 0,
+                    start,
+                    end,
+                    newline_before: false,
+                }],
                 dragging: false,
             },
             hint_kind: None,
@@ -928,82 +1343,206 @@ mod tests {
         VgeSelection {
             path: path.iter().map(|s| s.to_string()).collect(),
             on_alt: false,
-            creation_seq: seq,
-            cmd_index: 0,
-            kind: VgeSelKind::Image,
+            kind: VgeSelKind::Image {
+                creation_seq: seq,
+                cmd_index: 0,
+            },
             hint_kind: None,
         }
     }
 
+    /// A painted text run at `(x, y)`, `w` wide and `h` tall covering
+    /// `len` bytes, with boundaries only at its two ends — enough to
+    /// drive the reading-order walk without real shaping.
+    fn paint_text(
+        list: &mut PickList,
+        seq: u64,
+        cmd: u32,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        len: usize,
+    ) {
+        let mut it = item(
+            PickRect::new(x, y, w, h),
+            Transform2D::identity(),
+            PickRect::UNBOUNDED,
+            seq,
+        );
+        it.loc.cmd_index = cmd;
+        it.kind = PickKind::Text {
+            byte_len: len as u32,
+            scale: 1.0,
+            // Run-local offsets, like the layout that produced them:
+            // `stops` are measured from `extent.start_x`, which is what
+            // `local.x` carries.
+            stops: list.intern_stops(&[(0, 0.0), (len, w)]),
+        };
+        list.push(it);
+    }
+
     #[test]
-    fn selection_range_is_direction_agnostic() {
-        let forward = selection(&[], 1, 2, 7);
-        let backward = selection(&[], 1, 7, 2);
-        assert_eq!(forward.text_range(), Some((2, 7)));
-        assert_eq!(backward.text_range(), Some((2, 7)));
-        assert!(!forward.is_empty());
+    fn selection_covers_and_is_empty_by_its_segments() {
+        let sel = selection(&[], 1, 2, 7);
+        assert_eq!(
+            sel.segments(),
+            &[VgeSelSeg {
+                creation_seq: 1,
+                cmd_index: 0,
+                start: 2,
+                end: 7,
+                newline_before: false
+            }]
+        );
+        // A zero-width selection at one byte is empty whatever order the
+        // drag came in.
         assert!(selection(&[], 1, 3, 3).is_empty());
-        // An image selection has no range and is never empty.
+        assert!(!sel.is_empty());
+        // An image selection has no spans and is never empty.
         let img = image_selection(&[], 1);
-        assert_eq!(img.text_range(), None);
+        assert!(img.segments().is_empty());
+        assert!(img.anchor().is_none());
         assert!(!img.is_empty());
         assert!(img.is_image());
     }
 
     #[test]
-    fn selection_targets_one_command_in_one_scope() {
+    fn an_unmoved_text_selection_is_empty_and_validates_its_anchor() {
+        let mut sel = selection(&[], 9, 2, 2);
+        let VgeSelKind::Text { segments, .. } = &mut sel.kind else {
+            unreachable!();
+        };
+        segments.clear();
+        assert!(sel.is_empty());
+
+        let mut calls = 0;
+        assert!(!sel.text_is_live(|seg| {
+            calls += 1;
+            assert_eq!(seg.creation_seq, 9);
+            assert_eq!(seg.cmd_index, 0);
+            assert_eq!((seg.start, seg.end), (2, 2));
+            false
+        }));
+        assert_eq!(calls, 1, "the empty coverage falls back to its anchor");
+        assert!(sel.text_is_live(|_| true));
+    }
+
+    #[test]
+    fn segment_at_matches_one_command_in_one_scope() {
         let sel = selection(&["pane1"], 4, 0, 3);
         let pane = ["pane1".to_string()];
-        assert!(sel.targets(&pane, false, 4, 0));
+        assert!(sel.segment_at(&pane, false, 4, 0).is_some());
         // Wrong screen, element, command index or scope: no match.
-        assert!(!sel.targets(&pane, true, 4, 0));
-        assert!(!sel.targets(&pane, false, 5, 0));
-        assert!(!sel.targets(&pane, false, 4, 1));
-        assert!(!sel.targets(&[], false, 4, 0));
-        assert!(!sel.targets(&["pane2".to_string()], false, 4, 0));
+        assert!(sel.segment_at(&pane, true, 4, 0).is_none());
+        assert!(sel.segment_at(&pane, false, 5, 0).is_none());
+        assert!(sel.segment_at(&pane, false, 4, 1).is_none());
+        assert!(sel.segment_at(&[], false, 4, 0).is_none());
+        assert!(
+            sel.segment_at(&["pane2".to_string()], false, 4, 0)
+                .is_none()
+        );
     }
 
     #[test]
-    fn find_locates_the_selected_run_in_this_frame() {
+    fn coverage_within_one_run_is_a_partial_slice() {
         let mut list = PickList::new();
-        let r = PickRect::new(0.0, 0.0, 10.0, 10.0);
-        let pane_id = list.intern_path(&["pane1".to_string()], (0.0, 0.0));
+        paint_text(&mut list, 1, 0, 0.0, 0.0, 40.0, 20.0, 5);
 
-        // Same creation_seq in two different scopes — the path is what
-        // tells them apart.
-        let mut host_text = item(r, Transform2D::identity(), PickRect::UNBOUNDED, 4);
-        host_text.kind = PickKind::Text {
-            byte_len: 3,
-            scale: 1.0,
-            stops: list.intern_stops(&[(0, 0.0), (3, 10.0)]),
-        };
-        let mut pane_text = host_text;
-        pane_text.loc.path_id = pane_id;
-        list.push(host_text);
-        list.push(pane_text);
-
-        let found = list.find(&selection(&["pane1"], 4, 0, 3)).expect("in pane");
-        assert_eq!(found.loc.path_id, pane_id);
-        let found = list.find(&selection(&[], 4, 0, 3)).expect("on host");
-        assert_eq!(found.loc.path_id, 0);
-        assert!(list.find(&selection(&["pane2"], 4, 0, 3)).is_none());
-        assert!(list.find(&selection(&[], 9, 0, 3)).is_none());
+        // Anchor at byte 1; pointer inside the same run past its centre
+        // (nearest boundary is the end) — one span between them.
+        let segs = list
+            .extend_text_selection(&[], false, 1, 0, 1, 30.0, 10.0)
+            .expect("the anchor run is painted");
+        assert_eq!(segs.len(), 1);
+        assert_eq!((segs[0].start, segs[0].end), (1, 5));
+        assert!(!segs[0].newline_before);
     }
 
     #[test]
-    fn find_matches_the_selections_own_kind() {
+    fn coverage_spans_runs_of_the_same_line_without_newlines() {
         let mut list = PickList::new();
-        // An image at the same coordinates as a text selection must not
-        // be mistaken for the selected run, and vice versa.
+        paint_text(&mut list, 1, 0, 0.0, 0.0, 40.0, 20.0, 5);
+        paint_text(&mut list, 2, 1, 50.0, 0.0, 30.0, 20.0, 3);
+
+        // Drag from byte 2 of the first run into the second: both runs
+        // share a visual line, so no newline; the middle span is whole
+        // and the far end stops at the pointer's insertion offset.
+        let segs = list
+            .extend_text_selection(&[], false, 1, 0, 2, 75.0, 10.0)
+            .expect("the anchor run is painted");
+        assert_eq!(segs.len(), 2);
+        assert_eq!((segs[0].start, segs[0].end), (2, 5));
+        assert_eq!((segs[1].start, segs[1].end), (0, 3));
+        assert!(!segs[1].newline_before);
+    }
+
+    #[test]
+    fn coverage_crosses_bands_and_marks_newlines() {
+        let mut list = PickList::new();
+        paint_text(&mut list, 1, 0, 0.0, 0.0, 40.0, 20.0, 5);
+        paint_text(&mut list, 2, 0, 0.0, 60.0, 40.0, 20.0, 5);
+
+        // The first run is band 0; the pointer two lines down lands
+        // inside the second — one segment per run, a newline where the
+        // bands change.
+        let segs = list
+            .extend_text_selection(&[], false, 1, 0, 2, 30.0, 70.0)
+            .expect("the anchor run is painted");
+        assert_eq!(segs.len(), 2);
+        assert!(!segs[0].newline_before);
+        assert!(segs[1].newline_before);
+    }
+
+    #[test]
+    fn coverage_clamps_past_the_edges_of_the_frame() {
+        let mut list = PickList::new();
+        paint_text(&mut list, 1, 0, 0.0, 20.0, 40.0, 20.0, 5);
+
+        // The pointer above everything selects from the first character;
+        // below everything it stops after the last.
+        let above = list
+            .extend_text_selection(&[], false, 1, 0, 2, 10.0, -10.0)
+            .expect("the anchor run is painted");
+        assert_eq!(above.len(), 1);
+        assert_eq!((above[0].start, above[0].end), (0, 2));
+
+        let below = list
+            .extend_text_selection(&[], false, 1, 0, 2, 10.0, 999.0)
+            .expect("the anchor run is painted");
+        assert_eq!(below.len(), 1);
+        assert_eq!((below[0].start, below[0].end), (2, 5));
+    }
+
+    #[test]
+    fn coverage_needs_the_anchor_run_to_be_painted() {
+        let mut list = PickList::new();
+        paint_text(&mut list, 1, 0, 0.0, 0.0, 40.0, 20.0, 5);
+        // An element that no longer exists is not a frame to extend in.
+        assert!(
+            list.extend_text_selection(&[], false, 9, 0, 2, 10.0, 10.0)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn insert_offset_mirrors_the_nearest_boundary_rule() {
+        let mut list = PickList::new();
+        paint_text(&mut list, 1, 0, 0.0, 0.0, 40.0, 20.0, 5);
+        let hit = list.hit(1.0, 1.0).expect("the run");
+        // Boundaries only at the run's two ends: everything left of
+        // centre is byte 0, right of it byte 5.
+        assert_eq!(list.insert_offset(hit.item, -5.0), Some(0));
+        assert_eq!(list.insert_offset(hit.item, 21.0), Some(5));
+        // An image has no insertion point.
         list.push(item(
-            PickRect::new(0.0, 0.0, 10.0, 10.0),
+            PickRect::new(0.0, 40.0, 10.0, 10.0),
             Transform2D::identity(),
             PickRect::UNBOUNDED,
-            4,
+            2,
         ));
-        assert!(list.find(&selection(&[], 4, 0, 3)).is_none());
-        assert!(list.find(&image_selection(&[], 4)).is_some());
-        assert!(list.find(&image_selection(&[], 5)).is_none());
+        let img = list.hit(5.0, 45.0).expect("the image");
+        assert_eq!(list.insert_offset(img.item, 3.0), None);
     }
 
     #[test]

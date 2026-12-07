@@ -266,6 +266,7 @@ fn install<CB: vt100::Callbacks>(
 ) {
     let (rows, cols) = parser.screen().size();
     parser.screen_mut().install_binary_snapshot(decoded.vt);
+    let snapshot_top = parser.screen().top_of_live_screen();
     if parser.screen().size() != (rows, cols) {
         parser.screen_mut().set_size(rows, cols);
     }
@@ -274,6 +275,7 @@ fn install<CB: vt100::Callbacks>(
     // The line origin both sub-engines anchor against came in with the
     // vt100 part installed just above — and moved again if the resize
     // pushed rows into scrollback.
+    vge.rebase_alternate_screen(snapshot_top, parser.screen().top_of_live_screen());
     vge.sync_top_of_live_screen(parser);
     prt.sync_top_of_live_screen(parser);
 }

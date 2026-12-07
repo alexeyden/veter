@@ -74,12 +74,9 @@ impl ClipboardManager {
 
     pub fn get_primary(&mut self) -> Option<String> {
         use arboard::{GetExtLinux, LinuxClipboardKind};
-        self.inner.as_mut().and_then(|cb| {
-            cb.get()
-                .clipboard(LinuxClipboardKind::Primary)
-                .text()
-                .ok()
-        })
+        self.inner
+            .as_mut()
+            .and_then(|cb| cb.get().clipboard(LinuxClipboardKind::Primary).text().ok())
     }
 }
 
@@ -146,12 +143,7 @@ impl HostCallbacks {
 }
 
 impl vt100::Callbacks for HostCallbacks {
-    fn copy_to_clipboard(
-        &mut self,
-        _: &mut vt100::Screen,
-        _ty: &[u8],
-        data: &[u8],
-    ) {
+    fn copy_to_clipboard(&mut self, _: &mut vt100::Screen, _ty: &[u8], data: &[u8]) {
         // §8.4 — `data` is base64. Bad input ⇒ drop silently rather than
         // poisoning the clipboard with garbage.
         let Some(decoded) = b64_decode(data) else {
@@ -186,12 +178,7 @@ impl vt100::Callbacks for HostCallbacks {
         self.request(TerminalRequest::SizeReport(op));
     }
 
-    fn set_palette_color(
-        &mut self,
-        _: &mut vt100::Screen,
-        index: u8,
-        spec: &[u8],
-    ) {
+    fn set_palette_color(&mut self, _: &mut vt100::Screen, index: u8, spec: &[u8]) {
         // A spec we can't read is dropped here rather than queued: the
         // App has nothing better to do with it either.
         if let Some(rgb) = veter_host::query::parse_color_spec(spec) {
@@ -203,11 +190,7 @@ impl vt100::Callbacks for HostCallbacks {
         self.request(TerminalRequest::QueryPalette(index));
     }
 
-    fn reset_palette_color(
-        &mut self,
-        _: &mut vt100::Screen,
-        index: Option<u8>,
-    ) {
+    fn reset_palette_color(&mut self, _: &mut vt100::Screen, index: Option<u8>) {
         self.request(TerminalRequest::ResetPalette(index));
     }
 
@@ -222,19 +205,11 @@ impl vt100::Callbacks for HostCallbacks {
         }
     }
 
-    fn query_dynamic_color(
-        &mut self,
-        _: &mut vt100::Screen,
-        which: vt100::DynamicColor,
-    ) {
+    fn query_dynamic_color(&mut self, _: &mut vt100::Screen, which: vt100::DynamicColor) {
         self.request(TerminalRequest::QueryDynamic(which));
     }
 
-    fn reset_dynamic_color(
-        &mut self,
-        _: &mut vt100::Screen,
-        which: vt100::DynamicColor,
-    ) {
+    fn reset_dynamic_color(&mut self, _: &mut vt100::Screen, which: vt100::DynamicColor) {
         self.request(TerminalRequest::ResetDynamic(which));
     }
 }

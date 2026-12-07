@@ -15,10 +15,10 @@ use femtovg::{Canvas, Color, Paint, Path, Renderer};
 
 use prt_protocol::command::CursorStyle;
 
-use veter_host::prt::portal::{Portal, PortalAnchor, PortalContent};
-use veter_host::prt::state::PrtState;
 use crate::renderer::TerminalRenderer;
 use crate::vge;
+use veter_host::prt::portal::{Portal, PortalAnchor, PortalContent};
+use veter_host::prt::state::PrtState;
 
 /// Drives portal-targeted selection rendering. Carries the absolute
 /// (target-vt100) selection coords plus the path of portal IDs from
@@ -217,8 +217,7 @@ fn render_portal_at<T: Renderer>(
     //                                  unfocused, descend with `rest`.
     //   otherwise                    ⇒ self is on a different branch,
     //                                  render unfocused, descend empty.
-    let is_focused_leaf =
-        focus_chain.len() == 1 && focus_chain[0] == portal.id.as_str();
+    let is_focused_leaf = focus_chain.len() == 1 && focus_chain[0] == portal.id.as_str();
     let on_chain = !focus_chain.is_empty() && focus_chain[0] == portal.id.as_str();
     let sub_focus_chain: &[&str] = if on_chain && !is_focused_leaf {
         &focus_chain[1..]
@@ -469,7 +468,12 @@ fn draw_unfocused_cursor<T: Renderer>(
             let mut path = Path::new();
             // Inset by 0.5 px so the outline lands on a half-pixel grid
             // and the stroke fills the cell width without spilling.
-            path.rect(x + 0.5, y + 0.5, (cell_w - 1.0).max(0.0), (cell_h - 1.0).max(0.0));
+            path.rect(
+                x + 0.5,
+                y + 0.5,
+                (cell_w - 1.0).max(0.0),
+                (cell_h - 1.0).max(0.0),
+            );
             let mut paint = Paint::color(Color::rgba(204, 204, 204, 200));
             paint.set_line_width(1.0);
             canvas.stroke_path(&path, &paint);
