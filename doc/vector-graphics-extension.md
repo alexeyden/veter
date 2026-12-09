@@ -1399,11 +1399,24 @@ parent-relative.
     place — so this loses nothing, and it is what keeps the cost
     proportional to output rather than to scrollback depth.
 
+  Both rules assume the main screen. On the **alternate screen** their
+  premises fail: there is no scrollback holding a stale copy, every row
+  may be rewritten in place, and a full-screen application's own
+  virtualized scrollback moves existing rows *up*, so an absolute line
+  index says nothing about recency. There the terminal MUST search the
+  whole current screen and re-pin to its bottom-most occurrence, in
+  either direction. A copy that is not on the screen is not anywhere —
+  the alternate grid has no history to search — so the element MUST NOT
+  be drawn until a later frame carries the marker again; leaving it at
+  its last row would draw it over rows whose text has moved away. The
+  element set is replaced on entering the alternate screen (§5.4), so a
+  main-screen marker does not follow its text there.
+
   Re-resolution MUST run ahead of scrollback eviction (§5.2), so an
   element whose original row has just aged out is saved by a copy the
-  same write printed. A marker that has stopped appearing anywhere
-  leaves the element where it last was; it does not revert to the
-  fallback.
+  same write printed. On the main screen, a marker that has stopped
+  appearing anywhere leaves the element where it last was; it does not
+  revert to the fallback.
 
   Tracking is what makes this mode usable by a client that does not own
   the pane. Every TUI repaints — after a suspend and resume, a resize, a

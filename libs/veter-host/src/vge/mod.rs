@@ -456,6 +456,59 @@ mod tests {
     }
 
     #[test]
+    fn a_marker_anchor_follows_the_marker_up_a_scrolling_alt_screen() {
+        // The fullscreen renderer (Claude Code's alt-screen one) keeps
+        // its own virtualized scrollback: content moves *up* within the
+        // alternate screen, and the marker with it. The main-screen
+        // rules invert here: there is no scrollback to hold a stale
+        // copy, and the newest occurrence is simply the one on the
+        // current screen, wherever it is.
+        let (mut engine, mut parser) = engine_and_parser();
+        let mut chunk = b"\x1b[?1049h\x1b[3;1H".to_vec(); // marker on row 2 of 4
+        chunk.extend_from_slice(b"<<tok>>");
+        chunk.extend(create_anchored(
+            "m",
+            1.0,
+            OriginAnchor::Marker("<<tok>>".into()),
+        ));
+        drive_terminal_stage(&mut engine, &mut parser, &chunk, None);
+        let top = engine.top_of_live_screen();
+        assert!(parser.screen().alternate_screen());
+        // Marker on row 2, element one row below it.
+        assert_eq!(engine.state.elements()["m"].anchor_line, top + 3);
+
+        // One line feed at the bottom scrolls the alt grid: the marker
+        // moves to row 1 and the element must travel with it.
+        drive_terminal_stage(&mut engine, &mut parser, b"\x1b[4;1H\n", None);
+        assert_eq!(parser.screen().last_row_offset_containing("<<tok>>"), Some(1));
+        assert_eq!(
+            engine.state.elements()["m"].anchor_line,
+            top + 2,
+            "the element re-pins onto the copy the scroll left on screen"
+        );
+
+        // And again, to row 0.
+        drive_terminal_stage(&mut engine, &mut parser, b"\x1b[4;1H\n", None);
+        assert_eq!(engine.state.elements()["m"].anchor_line, top + 1);
+
+        // One more scroll takes the marker off the screen. There is no
+        // alt scrollback to find it in, so the element is parked above
+        // the viewport rather than left floating over text that has
+        // moved up under it.
+        drive_terminal_stage(&mut engine, &mut parser, b"\x1b[4;1H\n", None);
+        assert_eq!(parser.screen().last_row_offset_containing("<<tok>>"), None);
+        assert!(
+            engine.state.elements()["m"].anchor_line < top - 1024,
+            "parked far enough above the viewport that a tall image cannot \
+             paint any of its rows"
+        );
+
+        // A later frame that prints the marker again claims it back.
+        drive_terminal_stage(&mut engine, &mut parser, b"\x1b[3;1H<<tok>>", None);
+        assert_eq!(engine.state.elements()["m"].anchor_line, top + 3);
+    }
+
+    #[test]
     fn a_marker_anchor_is_never_dragged_back_to_an_older_copy() {
         // Absolute line indices only grow, so the row an element
         // already sits on is at least as recent as anything above it.

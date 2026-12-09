@@ -162,6 +162,20 @@ fn tracked_marker(is_top_level: bool, anchor: &OriginAnchor) -> Option<String> {
     }
 }
 
+/// `anchor_line` a marker-anchored element is parked at while its marker
+/// is absent from the alternate screen.
+///
+/// The alt grid has no scrollback, so a marker that is not on screen is
+/// not anywhere, and drawing the element at its last row would put it
+/// over rows whose text has moved away. It has to be expressed as a line
+/// rather than as a separate "hidden" flag: `anchor_line` is the only
+/// per-element placement state, and it travels in the VSS snapshot — a
+/// renderer reattaching to a daemon finds the element parked exactly
+/// where the daemon left it. The value is far above any viewport (and
+/// well past the renderer's ±1024-row cull margin), so nothing is
+/// painted; the next frame that carries the marker re-pins it.
+const PARKED_ANCHOR_LINE: i64 = i64::MIN / 4;
+
 /// Parser payload cap derived from an advertised policy limit.
 ///
 /// The two serve different purposes and must not be the same number.
@@ -1400,12 +1414,15 @@ impl VgeEngine {
         // snapshot restore uses the same origin as live painting.
         self.rebase_alternate_screen(self.top_of_live_screen, top);
         self.top_of_live_screen = top;
+        // Before eviction, not after: an element whose old line has
+        // just aged out of scrollback is saved by a marker this chunk
+        // reprinted, and the whole point of tracking is that a
+        // repainting application keeps its graphics. Runs on both
+        // screens: a full-screen application rewrites the alternate
+        // screen in place and scrolls it, moving a marker just as a
+        // main-screen repaint reprinting it lower down does.
+        self.retrack_markers(parser);
         if !self.state.on_alt() {
-            // Before eviction, not after: an element whose old line has
-            // just aged out of scrollback is saved by a marker this
-            // chunk reprinted, and the whole point of tracking is that
-            // a repainting application keeps its graphics.
-            self.retrack_markers(parser);
             self.evict(parser.screen().scrollback_fill());
         }
     }
@@ -1415,13 +1432,15 @@ impl VgeEngine {
     ///
     /// A marker anchor is live. An application that repaints — which,
     /// for anything built on a TUI framework, means every application
-    /// that redraws after a suspend, a resize or a scroll — reprints
-    /// the marker line as *new text* further down rather than moving
-    /// the old one. Resolving once would leave the element glued to the
-    /// copy the repaint superseded, drifting up into scrollback while
-    /// the space the application reserved for it sits empty.
+    /// that redraws after a suspend, a resize or a scroll — prints the
+    /// marker again as *new text*, and the element has to travel with
+    /// it. Resolving once would leave the element glued to the copy
+    /// the repaint superseded, drifting up into scrollback while the
+    /// space the application reserved for it sits empty.
     ///
-    /// Two rules keep this bounded and stable:
+    /// How "newest" is found depends on the screen:
+    ///
+    /// On the **main screen** two rules keep it bounded and stable:
     ///
     /// * **Forward only.** An occurrence at or above the element's
     ///   current anchor never moves it. Absolute line indices only
@@ -1436,14 +1455,34 @@ impl VgeEngine {
     ///   the cost proportional to output rather than to scrollback
     ///   depth.
     ///
-    /// Main screen only, like every other line-tracking path here: the
-    /// alternate screen has no scrollback, its `top_of_live_screen` is
-    /// frozen at the main grid's, and its element set is discarded
-    /// wholesale on the way out (§5.4).
+    /// On the **alternate screen** both premises of those rules fail:
+    /// there is no scrollback to hold a stale copy, a full-screen
+    /// application rewrites every row in place, and its own scrolling
+    /// (a "virtualized scrollback", in a fullscreen TUI) moves existing
+    /// rows *up*, so the absolute line an element holds says nothing
+    /// about how recent it is. The search there is therefore the whole
+    /// current screen, in either direction, and the bottom-most
+    /// occurrence is the newest by definition. A copy that is not on
+    /// the screen is not anywhere — the alt grid has no history to
+    /// search — so the element is parked far above the viewport (see
+    /// [`PARKED_ANCHOR_LINE`]) until a later frame prints it again.
+    /// (Leaving it at its last row, as the main screen's rules would,
+    /// draws it over rows whose text has moved away.) Restricting the
+    /// pass to the main screen is what left out-of-band images behind
+    /// when a fullscreen renderer scrolled the marker out from under
+    /// them.
     fn retrack_markers<CB: vt100::Callbacks>(&mut self, parser: &vt100::Parser<CB>) {
         let top = self.top_of_live_screen;
-        let floor = self.marker_scan_floor;
-        self.marker_scan_floor = top;
+        let alt = self.state.on_alt();
+        let floor = if alt {
+            // No scrollback, no floor: every row can be rewritten in
+            // place, and the bound is the screen itself.
+            i64::MIN
+        } else {
+            let floor = self.marker_scan_floor;
+            self.marker_scan_floor = top;
+            floor
+        };
 
         let mut moved: Vec<(String, i64)> = Vec::new();
         for (key, el) in self.state.elements().iter() {
@@ -1454,13 +1493,22 @@ impl VgeEngine {
             // recovering the marker's own line is what makes "newer
             // than where I am" expressible as a search bound.
             let row_offset = el.origin_y.floor() as i64;
-            let current = el.anchor_line - row_offset;
-            let min_offset = floor.max(current + 1) - top;
-            if let Some(found) = parser
+            let min_offset = if alt {
+                floor
+            } else {
+                let current = el.anchor_line - row_offset;
+                floor.max(current + 1) - top
+            };
+            match parser
                 .screen()
                 .last_row_offset_containing_from(marker, min_offset)
             {
-                moved.push((key.clone(), top + found + row_offset));
+                Some(found) => moved.push((key.clone(), top + found + row_offset)),
+                // No copy on the current screen. On the alt screen that
+                // means it is nowhere: park it above the viewport until
+                // a later frame carries the marker and re-pins it.
+                None if alt => moved.push((key.clone(), PARKED_ANCHOR_LINE)),
+                None => {}
             }
         }
         for (key, line) in moved {
