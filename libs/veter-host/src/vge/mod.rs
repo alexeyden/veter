@@ -52,6 +52,13 @@ pub fn drive_terminal_stage<CB: vt100::Callbacks>(
                     text_pending = true;
                 }
             }
+            Segment::Kitty(body) => {
+                if text_pending {
+                    engine.after_vt100_process(parser);
+                }
+                engine.apply_kitty(&body, parser);
+                text_pending = false;
+            }
             Segment::Payload(payload) => {
                 if text_pending {
                     engine.after_vt100_process(parser);

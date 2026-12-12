@@ -4787,6 +4787,32 @@ mod tests {
     // ---- Phase 10 (vge_in_portal): per-portal VGE plumbing -----------
 
     #[test]
+    fn kitty_images_and_replies_are_local_to_the_writing_pane() {
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
+        use image::ImageEncoder;
+        let mut png = Vec::new();
+        image::codecs::png::PngEncoder::new(&mut png)
+            .write_image(&[255; 4], 1, 1, image::ExtendedColorType::Rgba8)
+            .unwrap();
+        let mut engine = PrtEngine::new();
+        for pane in ["left", "right"] {
+            dispatch_one(&mut engine, CMD_CREATE_PORTAL, 1, &make_create_body(pane, 80, 24));
+        }
+        let body = encode::write_portal_body(&WritePortalBody {
+            id: "left".into(),
+            data: format!("hi\x1b_Ga=T,f=100,i=7,C=1;{}\x1b\\", STANDARD.encode(png)).into_bytes(),
+        });
+        let frames = dispatch_full(&mut engine, CMD_WRITE_PORTAL, 2, &body);
+        let mut r = Reader::new(&first_event(&frames, EVT_RAW_REPLY).unwrap().body);
+        assert_eq!(r.string().unwrap(), "left");
+        assert_eq!(r.bytes().unwrap(), b"\x1b_Gi=7;OK\x1b\\");
+        let panes = engine.state.current();
+        let left = &panes.content("left").unwrap().vge.state;
+        assert_eq!(left.elements().values().next().unwrap().origin_x, 2.);
+        assert!(panes.content("right").unwrap().vge.state.shared.images.is_empty());
+    }
+
+    #[test]
     fn per_portal_vge_probe_surfaces_as_raw_reply() {
         // A program inside a portal sends an ESC_VGE Probe envelope.
         // The host's per-portal VGE engine processes it and the

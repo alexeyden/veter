@@ -867,7 +867,10 @@ impl HostThemePalette {
     }
 }
 
+mod kitty;
+
 pub struct VgeEngine {
+    kitty_upload: Option<kitty::Upload>,
     apc: ApcStream,
     pub state: VgeState,
     pub limits: Limits,
@@ -955,7 +958,8 @@ impl VgeEngine {
             // can only drop silently, so it must sit comfortably
             // above the advertised cap — otherwise a body a little
             // over the limit vanishes instead of being refused.
-            apc: ApcStream::new().with_max_payload(apc_payload_cap(
+            kitty_upload: None,
+            apc: ApcStream::new().with_kitty_graphics().with_max_payload(apc_payload_cap(
                 limits.max_image_bytes as usize,
             )),
             state: VgeState::new(),
@@ -1158,6 +1162,7 @@ impl VgeEngine {
         // note in `PrtEngine::install_state_from_snapshot`).
         self.pending_image_deletes.clear();
         self.pending_uploads.clear();
+        self.kitty_upload = None;
         self.pending_cursor_queries = 0;
         self.pending_extended_cursor_queries = 0;
         // §7.3 — the snapshot carries the *sender's* style table, and
@@ -1249,6 +1254,7 @@ impl VgeEngine {
                 let deletes = self.state.reset();
                 self.pending_image_deletes.extend(deletes);
                 self.pending_uploads.clear();
+                self.kitty_upload = None;
                 // RIS rebuilds vt100's screen from scratch, line
                 // origin included, so follow it back to 0 now rather
                 // than waiting for the post-chunk refresh — a later
@@ -1401,6 +1407,7 @@ impl VgeEngine {
         } else if !now_alt && self.state.on_alt() {
             // Discards the whole alt element set, so every image those
             // elements held goes with it. Recount rather than unwind.
+            self.clear_kitty_screen();
             self.state.leave_alt_screen();
             self.recompute_image_refs();
         }

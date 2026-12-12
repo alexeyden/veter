@@ -15,7 +15,7 @@
 // `Vec<Segment>` instead — required by the terminal stage, which must
 // hand the vt100 the text preceding a command before applying it.
 //
-// Non-VGE APC sequences (e.g. iTerm-style `ESC _G...`) pass through verbatim
+// Except for opt-in Kitty graphics, non-VGE APCs pass through verbatim
 // so the underlying VT parser can still handle them. A VGE envelope is
 // recognized by the 3-byte uppercase `VGE` marker that follows `ESC _`
 // (§1.1: lowercase `vge` is the terminal-to-client direction we never
@@ -180,6 +180,8 @@ enum State {
     /// Inside `ESC _ ...`, still buffering the 3 marker bytes to decide
     /// VGE vs. other APC. They accumulate in `marker_buf`.
     ApcPrefix,
+    Kitty,
+    KittyEsc,
     /// Confirmed non-VGE APC — flush everything (including ESC _ and any
     /// already-consumed marker bytes) to passthrough until ST.
     ApcOther,
@@ -211,7 +213,7 @@ impl State {
     fn bulkable(self) -> bool {
         matches!(
             self,
-            State::Idle | State::ApcOther | State::ApcVge | State::ApcOverflow
+            State::Idle | State::ApcOther | State::Kitty | State::ApcVge | State::ApcOverflow
         )
     }
 }
@@ -225,6 +227,7 @@ fn next_esc(buf: &[u8]) -> Option<usize> {
 }
 
 pub struct ApcStream {
+    kitty: bool,
     state: State,
     /// Which 3-byte APC marker to extract. Defaults to the C2T marker
     /// (`VGE` uppercase) used for client→terminal commands. Use
@@ -280,6 +283,8 @@ pub enum Segment {
     Pass(Vec<u8>),
     /// One fully-received, un-stuffed VGE payload.
     Payload(Vec<u8>),
+    /// Kitty graphics control data and optional base64 payload, excluding framing.
+    Kitty(Vec<u8>),
     /// A side-channel VT sequence observed at this point. The bytes
     /// themselves are inside the immediately preceding `Pass`, so the
     /// event must be applied *after* that text reaches the vt100.
@@ -328,6 +333,7 @@ impl Default for ApcStream {
 impl ApcStream {
     pub fn new() -> Self {
         Self {
+            kitty: false,
             state: State::Idle,
             marker: *MARKER_C2T,
             max_payload: DEFAULT_MAX_PAYLOAD,
@@ -340,8 +346,16 @@ impl ApcStream {
         }
     }
 
+    /// Only the final terminal stage consumes graphics. Other users
+    /// (including reply readers) keep foreign APCs intact.
+    pub fn with_kitty_graphics(mut self) -> Self {
+        self.kitty = true;
+        self
+    }
+
     pub fn with_marker(marker: [u8; 3]) -> Self {
         Self {
+            kitty: false,
             state: State::Idle,
             marker,
             max_payload: DEFAULT_MAX_PAYLOAD,
@@ -405,6 +419,16 @@ impl ApcStream {
             // Over-cap body: these bytes are envelope payload, dropped
             // rather than passed through, until `ESC \` resyncs us.
             State::ApcOverflow => {}
+            State::Kitty => {
+                // 4096 base64 characters plus room for control fields.
+                if self.body.len() + run.len() > 5120 {
+                    self.state = self.overflow();
+                    // Abort any pending multi-chunk upload.
+                    out.segments.push(Segment::Kitty(Vec::new()));
+                } else {
+                    self.body.extend_from_slice(run);
+                }
+            }
             State::ApcVge => {
                 // Same cap as the per-byte arm: a body may reach
                 // `max_payload` exactly, and the byte after it overflows.
@@ -436,6 +460,11 @@ impl ApcStream {
             match seg {
                 Segment::Pass(bytes) => out.passthrough.extend_from_slice(&bytes),
                 Segment::Payload(p) => out.payloads.push(p),
+                Segment::Kitty(p) => {
+                    out.passthrough.extend_from_slice(b"\x1b_G");
+                    out.passthrough.extend(p);
+                    out.passthrough.extend_from_slice(b"\x1b\\");
+                }
                 Segment::Event(e) => out.events.push(e),
             }
         }
@@ -605,6 +634,31 @@ impl ApcStream {
                     State::Idle
                 }
             },
+            State::ApcPrefix | State::RecoverPrefix
+                if self.kitty && self.marker_len == 0 && b == b'G' =>
+            {
+                self.body.clear();
+                self.recover_flushed = None;
+                State::Kitty
+            }
+            State::Kitty => {
+                if b == ESC {
+                    State::KittyEsc
+                } else {
+                    self.bulk(&[b], out);
+                    self.state
+                }
+            }
+            State::KittyEsc => {
+                if b == ST_CLOSE {
+                    out.segments.push(Segment::Kitty(std::mem::take(&mut self.body)));
+                    State::Idle
+                } else {
+                    self.body.clear();
+                    out.segments.push(Segment::Kitty(Vec::new()));
+                    State::ApcOverflow
+                }
+            }
             State::RecoverPrefix => {
                 self.marker_buf[self.marker_len] = b;
                 self.marker_len += 1;
@@ -1340,6 +1394,7 @@ mod tests {
             match seg {
                 Segment::Pass(v) => pass.extend_from_slice(&v),
                 Segment::Payload(p) => payloads.push(p),
+                Segment::Kitty(_) => unreachable!(),
                 Segment::Event(e) => events.push(e),
             }
         }

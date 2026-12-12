@@ -11,6 +11,15 @@ Veter (Russian: *ветер*, "wind") is a GUI terminal emulator built around a 
 
 Every protocol is framed as APC envelopes (`ESC _ … ESC \`) so they pass cleanly through pipes, `script(1)`, and other terminal tooling.
 
+## Kitty PNG support
+
+Veter accepts direct PNG transfers over the [Kitty graphics protocol](https://sw.kovidgoyal.net/kitty/graphics-protocol/) in the main terminal and in vmux panes. To try image previews with Codex CLI 0.177.3, launch it with `TERM_PROGRAM=kitty codex` inside Veter. This sets the terminal hint for that invocation only.
+
+- Send `a=T,t=d,f=100` to display a PNG at the cursor. Split base64 data into chunks of up to 4096 characters using `m=1` and finish with `m=0`.
+- Use `c` and `r` for the size in cells and `C=1` to leave the cursor in place.
+- Upload with `a=t,i=…` and place later with `a=p,i=…`. Reuse a nonzero placement ID (`p`) to move it. Delete placements with `a=d,d=i,i=…` or release the image too with `d=I`.
+- Completed images survive session restore. File and shared-memory transfers, raw pixel uploads, animation and Unicode placeholder placements are unsupported.
+
 ## Tools
 
 | Crate | Purpose |

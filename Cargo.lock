@@ -3183,6 +3183,7 @@ dependencies = [
 name = "veter-host"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "image",
  "libc",
  "nix 0.29.0",
