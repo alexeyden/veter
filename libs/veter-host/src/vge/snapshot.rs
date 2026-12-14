@@ -21,10 +21,10 @@ use vge_protocol::encode::{write_concrete_style, write_draw_cmd};
 
 use super::state::{Element, ElementSet, SharedTables, UploadedImage, VgeState};
 
-/// Bumped on any breaking change to the binary layout below. Strict
-/// match — see [`super::state::VgeEngine::restore_from_binary_snapshot`].
+/// Bumped on any breaking change to the binary layout below. Readers also accept version 5.
 ///
 /// History:
+/// - v6: element jump targets and their revision.
 /// - v5: per-element tracked `marker` (§9.4) — a marker anchor is live,
 ///   so the string has to survive an attach or the element stops
 ///   following its marker on the renderer that took over.
@@ -35,12 +35,13 @@ use super::state::{Element, ElementSet, SharedTables, UploadedImage, VgeState};
 /// - v2: include `top_of_live_screen` so element `anchor_line` values
 ///   stay aligned with the receiving engine's line tracker.
 /// - v1: initial layout.
-pub(crate) const SNAPSHOT_KIND_VERSION: u16 = 5;
+pub(crate) const SNAPSHOT_KIND_VERSION: u16 = 6;
 
 /// Error returned when a VGE binary snapshot cannot be decoded.
 #[derive(Debug, Clone)]
 pub enum SnapshotError {
-    /// The leading `u16 kind_version` did not match
+    /// The leading `u16 kind_version` is unsupported.
+    /// The current writer uses
     /// [`SNAPSHOT_KIND_VERSION`].
     KindVersionMismatch { got: u16, want: u16 },
     /// A typed primitive could not be decoded (truncated, malformed).
@@ -137,7 +138,7 @@ pub(crate) fn decode_state(
 ) -> Result<DecodedState, SnapshotError> {
     let mut r = Reader::new(bytes);
     let kind = r.u16()?;
-    if kind != SNAPSHOT_KIND_VERSION {
+    if kind != 5 && kind != SNAPSHOT_KIND_VERSION {
         return Err(SnapshotError::KindVersionMismatch {
             got: kind,
             want: SNAPSHOT_KIND_VERSION,
@@ -148,10 +149,10 @@ pub(crate) fn decode_state(
     let scale_factor = r.f32()?;
 
     let shared = decode_shared(&mut r, decode_pixels)?;
-    let main = decode_element_set(&mut r)?;
+    let main = decode_element_set(&mut r, kind)?;
     let has_alt = r.bool()?;
     let alt = if has_alt {
-        Some(decode_element_set(&mut r)?)
+        Some(decode_element_set(&mut r, kind)?)
     } else {
         None
     };
@@ -287,12 +288,12 @@ fn encode_element_set(set: &ElementSet, w: &mut Writer) {
     w.u64(set.next_anonymous);
 }
 
-fn decode_element_set(r: &mut Reader) -> Result<ElementSet, SnapshotError> {
+fn decode_element_set(r: &mut Reader, kind: u16) -> Result<ElementSet, SnapshotError> {
     let n = r.varu()? as usize;
     let mut elements = HashMap::with_capacity(n);
     for _ in 0..n {
         let key = r.string()?.to_owned();
-        let elem = decode_element(r)?;
+        let elem = decode_element(r, kind)?;
         elements.insert(key, elem);
     }
     let creation_counter = r.u64()?;
@@ -358,9 +359,13 @@ fn encode_element(elem: &Element, w: &mut Writer) {
     w.bool(elem.is_visible);
     w.i32(elem.draw_order);
     w.u64(elem.creation_seq);
+    w.bool(elem.jumps.is_some());
+    if let Some(jumps) = &elem.jumps {
+        jumps.write(w);
+    }
 }
 
-fn decode_element(r: &mut Reader) -> Result<Element, SnapshotError> {
+fn decode_element(r: &mut Reader, kind: u16) -> Result<Element, SnapshotError> {
     let id = if r.bool()? {
         Some(r.string()?.to_owned())
     } else {
@@ -406,7 +411,13 @@ fn decode_element(r: &mut Reader) -> Result<Element, SnapshotError> {
     let is_visible = r.bool()?;
     let draw_order = r.i32()?;
     let creation_seq = r.u64()?;
+    let jumps = if kind >= 6 && r.bool()? {
+        Some(vge_protocol::jump::JumpTargets::read(r)?)
+    } else {
+        None
+    };
     Ok(Element {
+        jumps,
         id,
         commands,
         parent,

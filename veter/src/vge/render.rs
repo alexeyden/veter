@@ -438,6 +438,40 @@ fn render_element<T: Renderer>(
         }
     }
 
+    if let (Some(id), Some(jumps)) = (&el.id, &el.jumps) {
+        let transform = canvas.transform();
+        for target in &jumps.targets {
+            let regions: Vec<_> = target
+                .regions
+                .iter()
+                .filter_map(|r| {
+                    let bounds = PickRect::normalized(
+                        ox + r.x * cell_w,
+                        oy + r.y * cell_h,
+                        r.w * cell_w,
+                        r.h * cell_h,
+                    )
+                    .transformed_bounds(&transform)
+                    .intersect(ctx.clip);
+                    (!bounds.is_empty()).then_some(bounds)
+                })
+                .collect();
+            if !regions.is_empty() {
+                renderer.pick.jumps.push(super::pick::PaintedJump {
+                    path_id: ctx.path_id,
+                    on_alt: ctx.on_alt,
+                    creation_seq: el.creation_seq,
+                    event: vge_protocol::jump::JumpActivated {
+                        element_id: id.clone(),
+                        revision: jumps.revision,
+                        action_id: target.action_id,
+                    },
+                    regions,
+                });
+            }
+        }
+    }
+
     // Element's own commands render ON TOP of children (§9.2).
     for (cmd_index, cmd) in el.commands.iter().enumerate() {
         // Does the active text selection — or a hint span — live in this
@@ -976,6 +1010,7 @@ mod tests {
         Element {
             id: Some("e".into()),
             commands,
+            jumps: None,
             parent: None,
             children: Vec::new(),
             clip_size: None,

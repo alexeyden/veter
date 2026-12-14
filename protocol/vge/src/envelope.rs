@@ -113,11 +113,12 @@ pub struct ProbeBody {
     pub supported_image_encodings: u8,
     /// Parent-child nesting cap (§9.7). 0 means parenting unsupported.
     pub max_nesting_depth: u8,
+    pub max_jump_regions_per_element: u32,
 }
 
 impl ProbeBody {
     pub fn encode(&self) -> Vec<u8> {
-        let mut w = Writer::with_capacity(32);
+        let mut w = Writer::with_capacity(36);
         w.u16(self.protocol_version);
         w.u16(self.cell_pixel_width);
         w.u16(self.cell_pixel_height);
@@ -129,6 +130,7 @@ impl ProbeBody {
         w.u32(self.max_images);
         w.u8(self.supported_image_encodings);
         w.u8(self.max_nesting_depth);
+        w.u32(self.max_jump_regions_per_element);
         w.buf
     }
 
@@ -149,6 +151,7 @@ impl ProbeBody {
             max_images: r.u32()?,
             supported_image_encodings: r.u8()?,
             max_nesting_depth: r.u8().unwrap_or(0),
+            max_jump_regions_per_element: r.u32().unwrap_or(0),
         })
     }
 }
@@ -245,8 +248,9 @@ mod tests {
             max_images: 0,
             supported_image_encodings: 0,
             max_nesting_depth: 16,
+            max_jump_regions_per_element: 0,
         };
-        assert_eq!(pb.encode().len(), 32);
+        assert_eq!(pb.encode().len(), 36);
     }
 
     #[test]

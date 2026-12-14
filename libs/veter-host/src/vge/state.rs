@@ -275,6 +275,7 @@ pub struct Element {
     /// name its client gave it.
     pub id: Option<String>,
     pub commands: Vec<DrawCmd>,
+    pub jumps: Option<vge_protocol::jump::JumpTargets>,
     /// Storage key of the parent element, if any. None = top-level
     /// (anchor_line / sub_row are meaningful). Some = child (origin_x /
     /// origin_y are parent-relative; anchor_line is unused).
@@ -1693,6 +1694,7 @@ impl VgeEngine {
                     max_images: self.limits.max_images,
                     supported_image_encodings: self.limits.supported_image_encodings,
                     max_nesting_depth: self.limits.max_nesting_depth,
+                    max_jump_regions_per_element: vge_protocol::jump::MAX_JUMP_REGIONS,
                 };
                 Ok(pb.encode())
             }
@@ -1703,6 +1705,15 @@ impl VgeEngine {
                 } else {
                     self.cmd_delete_element(&id)
                 }
+            }
+            Command::SetJumpTargets { id, jumps } => {
+                let element = self
+                    .state
+                    .elements_mut()
+                    .get_mut(&id)
+                    .ok_or((ERR_UNKNOWN_ELEMENT, "id not found"))?;
+                element.jumps = (!jumps.targets.is_empty()).then_some(jumps);
+                Ok(Vec::new())
             }
             Command::UpdateCommands(b) => self.cmd_update_commands(b),
             Command::UpdateCommand(b) => self.cmd_update_command(b),
@@ -2158,6 +2169,7 @@ impl VgeEngine {
         self.state.elements_mut().insert(
             key.clone(),
             Element {
+                jumps: None,
                 id: id_field,
                 commands: b.commands,
                 parent: b.parent.clone(),
@@ -2455,6 +2467,7 @@ impl VgeEngine {
         // would collect the image out from under the new commands.
         self.retain_commands(&b.commands);
         let el = self.state.elements_mut().get_mut(&b.id).unwrap();
+        el.jumps = None;
         let old = std::mem::replace(&mut el.commands, b.commands);
         self.release_commands(&old);
         Ok(Vec::new())
@@ -2489,6 +2502,7 @@ impl VgeEngine {
         // Retain-then-release, same reasoning as `cmd_update_commands`.
         self.retain_commands(std::slice::from_ref(&b.command));
         let el = self.state.elements_mut().get_mut(&b.id).unwrap();
+        el.jumps = None;
         let old = std::mem::replace(&mut el.commands[b.index], b.command);
         self.release_commands(std::slice::from_ref(&old));
         Ok(Vec::new())
@@ -2531,6 +2545,7 @@ impl VgeEngine {
                 text.replace_range(start..end, &b.replacement);
             }
         }
+        el.jumps = None;
         Ok(Vec::new())
     }
 
@@ -2774,7 +2789,10 @@ mod tests {
         let _payload_len = r.u32().unwrap();
         assert_eq!(r.u8().unwrap(), RSP_PROBE);
         assert_eq!(r.u32().unwrap(), 7); // request_id echoed
-        assert_eq!(r.u32().unwrap(), 32); // body_len for ProbeBody (incl. max_nesting_depth)
+        let body_len = r.u32().unwrap() as usize;
+        assert_eq!(body_len, 36);
+        let probe = ProbeBody::decode(r.take(body_len).unwrap()).unwrap();
+        assert_eq!(probe.max_jump_regions_per_element, vge_protocol::jump::MAX_JUMP_REGIONS);
     }
 
     #[test]

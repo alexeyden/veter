@@ -49,8 +49,9 @@ pub enum Nav {
     Insert,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Event {
+    JumpActivated(vge_protocol::jump::JumpActivated),
     /// A printable character.
     Key(char),
     /// A control chord, normalised to its lowercase letter — Ctrl+A is
@@ -184,19 +185,22 @@ impl InputParser {
                             out.push(Event::Alt('\x7f'));
                             i += 2;
                         }
-                        // A control string — APC / DCS / OSC / PM / SOS
-                        // — is something the *terminal* sent: a VGE or
-                        // PRT response envelope, an OSC colour report,
-                        // a DCS answer. A client reads those off the
-                        // same channel as its keystrokes, and read as
-                        // keys they are an `Esc` followed by a burst of
-                        // whatever the payload happens to spell. Skip
-                        // the whole string and emit nothing.
+                        // Control strings share the input stream with keys.
+                        // Only VGE jump activations become input events.
                         b'_' | b'P' | b']' | b'^' | b'X' => {
-                            match find_string_end(&b[i..]) {
-                                Some(len) => i += len,
-                                None => break, // incomplete — keep buffering
+                            let Some(len) = find_string_end(&b[i..]) else {
+                                break;
+                            };
+                            let seq = &b[i..i + len];
+                            if seq.starts_with(b"\x1b_vge") {
+                                use vge_protocol::{apc::ApcStream, jump::JumpActivated};
+                                let mut stream = ApcStream::with_marker(*b"vge");
+                                let payloads = stream.feed(seq).payloads;
+                                out.extend(payloads.iter().filter_map(|payload| {
+                                    JumpActivated::from_payload(payload).map(Event::JumpActivated)
+                                }));
                             }
+                            i += len;
                         }
                         // A stray ST with no string open. Not a
                         // keypress either.
@@ -549,6 +553,7 @@ mod tests {
             max_images: 1024,
             supported_image_encodings: 0x03,
             max_nesting_depth: 8,
+            max_jump_regions_per_element: 0,
         };
         let mut frames = Vec::new();
         append_frame(

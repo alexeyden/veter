@@ -15,6 +15,7 @@ pub mod command;
 pub mod encode;
 pub mod envelope;
 pub mod frame;
+pub mod jump;
 pub mod path;
 
 pub use apc::TerminalEvent;

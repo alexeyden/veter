@@ -13,9 +13,9 @@ format below is self-contained — no part of TinyVG is required to
 implement this protocol. It is designed for local PTYs and 8-bit-clean
 SSH sessions; tmux/screen-style multiplexers are out of scope.
 
-The protocol is binary, command-batched, and carries no graphical event
-stream — input handling stays with the client TUI, using the existing VT100
-keyboard/mouse reporting. All graphical state lives in the terminal and is
+The protocol is binary and command-batched. The client handles ordinary
+keyboard and mouse input through VT100 reporting. Jump target activations
+arrive as VGE input events (§16). All graphical state lives in the terminal and is
 manipulated by addressable commands.
 
 ## 1. Wire format
@@ -222,6 +222,7 @@ later sections.
 | 0x0F | UpdateSize         | §9.5         |
 | 0x10 | UpdateTransform    | §9.12        |
 | 0x11 | QueryHit           | §15          |
+| 0x12 | SetJumpTargets     | §16          |
 
 `0x0E` is **retired**. It was `ClearAll`, whose job is now done by
 `DeleteElement` with an empty prefix (§6.2, §6.7).
@@ -231,8 +232,8 @@ All other frame_type values are reserved and MUST be rejected with
 
 ## 4. Responses (terminal → client)
 
-Every command produces exactly one response frame. Response frame layout
-matches §1.2 (frame_type, request_id, body_length, body).
+Commands that request acknowledgements produce one response frame.
+Responses and unsolicited input events use the frame layout from §1.2.
 
 | Code | Response       | Body                                                     |
 |------|----------------|----------------------------------------------------------|
@@ -241,6 +242,7 @@ matches §1.2 (frame_type, request_id, body_length, body).
 | 0x03 | ProbeResponse  | as in §2.1                                               |
 | 0x04 | ChunkAck       | `string image_id, u32 bytes_received` (§8.2)             |
 | 0x05 | HitResponse    | as in §15                                                |
+| 0x06 | JumpActivated  | unsolicited input event, as in §16                        |
 
 `error_code` values:
 
@@ -1953,23 +1955,13 @@ u32     byte_len        ; as a byte range into the run's text
 
 ### 15.1 Why the terminal answers this
 
-Everything else in this protocol is one-way: the client says what to
-draw and the terminal draws it. Hit-testing is the one question the
-client cannot answer for itself, because where an element lands is the
-product of scrollback anchoring (§5.2), the element's transform
-(§9.11), the ancestor chain of clip rects (§9.2) and — inside a portal
-— that portal's origin, and because a `DrawText` has no extent on the
-wire at all. The client knows the transform it chose; it does not know
-the font, the shaping, or which character its user just clicked.
+Hit-testing depends on scrollback anchoring (§5.2), the element's
+transform (§9.11), ancestor clipping (§9.2), the portal's origin and the
+terminal's text shaping. The client can query the painted result to
+recover the draw command and text range under a point.
 
-`QueryHit` is a **query, not an event**. Mouse input keeps arriving on
-the client's own tty exactly as before (§9.10), the client keeps
-deciding what a click means, and no VGE frame is ever sent
-unsolicited. Adding a mouse-event channel instead would have put input
-on two paths at once — the raw report on the tty and a frame relayed
-through whatever multiplexer sits between — with no ordering between
-them, and would have made the terminal arbitrate which of two clients
-owns a point. Neither is worth the one primitive that was missing.
+Mouse input follows the client's existing tty route (§9.10). The client
+may issue a `QueryHit` when it needs to interpret a click.
 
 ### 15.2 Coordinates
 
@@ -2031,3 +2023,47 @@ absence of one.
 Clients MUST cope. A hit test is an improvement on geometry the client
 can approximate itself, never the only way it can work: fall back to
 testing against the origins and sizes it sent.
+
+## 16. App jump targets
+
+`SetJumpTargets` (command `0x12`) replaces the jump targets of a named
+element on the current screen. The host advertises support in an optional
+trailing `u32 max_jump_regions_per_element` in the probe response. A zero
+or absent field means the feature is unavailable.
+
+```text
+string  element_id
+u32     revision
+varu    target_count
+repeat target_count:
+    u32   action_id
+    varu  region_count
+    rect  regions[region_count]
+```
+
+Each action ID is unique within the element and identifies an app action.
+Keep IDs stable for the same action across redraws. Use a fresh revision
+when replacing the set. Each target has at least one rectangle. All
+coordinates must be finite, and both dimensions must be positive. The
+total rectangle count must fit the advertised cap. An empty set clears
+the declaration. The terminal validates the replacement before applying it.
+
+Rectangles use element-local cells and follow the element's transform,
+visibility and clipping. Several rectangles may describe one action,
+such as a link wrapped across lines. Veter assigns one keyboard badge
+per visible action in the focused pane and places it on the first
+visible fragment. App badges appear alongside detected hints in hint mode
+(`Ctrl+Shift+F` by default).
+
+Deleting an element, replacing its draw list, editing a draw command,
+or updating its text clears its targets. Clients can publish the new
+targets after the content update in the same envelope. A VSS snapshot
+preserves the declaration and its revision.
+
+When the user invokes a badge, the terminal sends an unsolicited
+`JumpActivated` frame (type `0x06`, request ID `0`) in its own lowercase
+`vge` envelope on the declaring pane's input stream. For a portal, this
+travels through PRT `RawReply`, including each enclosing portal. The
+body is `string element_id, u32 revision, u32 action_id`. Clients should
+ignore events for superseded revisions and dispatch current events to the
+action identified by the element and action ID.

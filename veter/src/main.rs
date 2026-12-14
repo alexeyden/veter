@@ -6,6 +6,7 @@ use veter::{clipboard, handoff, hints, prt, pty, renderer, search, ses, vft, vge
 mod config;
 use config::{HostAction, SearchAction, SelectionAction};
 
+use std::collections::HashSet;
 use std::io::Read;
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -927,6 +928,8 @@ struct App {
     /// Opened by `/` when the focused-leaf parser has scrollback > 0;
     /// closed by Esc (restores scrollback) or once the user is done.
     search: Option<SearchState>,
+    app_jump_path: Vec<String>,
+    app_jump_labels: Vec<(char, vge::pick::PaintedJump)>,
 
     /// User configuration loaded once at startup (accent palette,
     /// search-chrome colors, host key chords, selection commands).
@@ -1954,6 +1957,7 @@ fn draw_jump_labels<T: femtovg::Renderer, CB: vt100::Callbacks>(
     search: &SearchState,
     prt: &prt::PrtEngine,
     parser: &vt100::Parser<CB>,
+    reserved: &HashSet<char>,
 ) {
     if search.labels.is_empty() {
         return;
@@ -2020,6 +2024,9 @@ fn draw_jump_labels<T: femtovg::Renderer, CB: vt100::Callbacks>(
     };
 
     for label_info in &search.labels {
+        if reserved.contains(&label_info.ch) {
+            continue;
+        }
         match &label_info.target {
             JumpTarget::Grid {
                 anchor_line,
@@ -2053,6 +2060,63 @@ fn draw_jump_labels<T: femtovg::Renderer, CB: vt100::Callbacks>(
         }
     }
     vge::render::render_chrome(canvas, tr, &cmds, origin_x, origin_y);
+}
+
+fn draw_app_jump_labels<T: femtovg::Renderer>(
+    canvas: &mut Canvas<T>,
+    tr: &mut renderer::TerminalRenderer,
+    path: &[String],
+    previous: &[(char, vge::pick::PaintedJump)],
+) -> Vec<(char, vge::pick::PaintedJump)> {
+    let mut jumps: Vec<_> = tr
+        .pick
+        .jumps
+        .iter()
+        .filter(|jump| tr.pick.path(jump.path_id) == path)
+        .collect();
+    jumps.sort_by(|a, b| {
+        a.regions[0]
+            .y
+            .total_cmp(&b.regions[0].y)
+            .then(a.regions[0].x.total_cmp(&b.regions[0].x))
+    });
+    let visible: Vec<_> = (0..jumps.len()).collect();
+    let assigned = assign_jump_labels(&visible, &HashSet::new(), HINT_LABEL_ALPHABET, |idx| {
+        let jump = jumps[idx];
+        previous
+            .iter()
+            .find(|(_, old)| {
+                old.on_alt == jump.on_alt
+                    && old.event.element_id == jump.event.element_id
+                    && old.event.action_id == jump.event.action_id
+            })
+            .map(|(key, _)| *key)
+    });
+    let px = vge_ui::paint::Px {
+        w: tr.cell_width,
+        h: tr.cell_height,
+    };
+    let engine = vge_ui::style::engine();
+    let mut commands = Vec::new();
+    let labels = assigned
+        .into_iter()
+        .map(|(idx, key)| {
+            let jump = jumps[idx];
+            let (fill, ink) = jump_label_colors(key);
+            engine.jump_label(
+                &mut commands,
+                px,
+                jump.regions[0].x / px.w,
+                jump.regions[0].y / px.h,
+                key.encode_utf8(&mut [0; 4]),
+                renderer::femto_to_command(fill),
+                renderer::femto_to_command(ink),
+            );
+            (key, jump.clone())
+        })
+        .collect();
+    vge::render::render_chrome(canvas, tr, &commands, 0.0, 0.0);
+    labels
 }
 
 /// The leaf-local cell a VGE hint's label is drawn at: just past its
@@ -2530,6 +2594,8 @@ impl App {
             mouse_buttons_held: 0,
             last_motion_report: None,
             search: None,
+            app_jump_path: Vec::new(),
+            app_jump_labels: Vec::new(),
             config,
             keys,
             hint_config,
@@ -3276,12 +3342,14 @@ impl App {
             })
             .unwrap_or_default();
         let visible: Vec<usize> = (0..cands.len()).collect();
-        let assigned = assign_jump_labels(
-            &visible,
-            &std::collections::HashSet::new(),
-            HINT_LABEL_ALPHABET,
-            |idx| previous.get(&cands[idx].key).copied(),
-        );
+        let reserved = if path == self.app_jump_path {
+            self.app_jump_labels.iter().map(|(key, _)| *key).collect()
+        } else {
+            HashSet::new()
+        };
+        let assigned = assign_jump_labels(&visible, &reserved, HINT_LABEL_ALPHABET, |idx| {
+            previous.get(&cands[idx].key).copied()
+        });
         let labels: Vec<JumpLabel> = assigned
             .into_iter()
             .filter_map(|(idx, ch)| {
@@ -3324,6 +3392,25 @@ impl App {
                 let Some(x) = vge::pick::stop_x_for_byte(tr.pick.stops(stops), h.end) else {
                     continue;
                 };
+                let stops = tr.pick.stops(stops);
+                if let Some(start) = vge::pick::stop_x_for_byte(stops, h.start) {
+                    let (mx, my) = item.to_device.transform_point(
+                        item.local.x + (start + x) * 0.5,
+                        item.local.y + item.local.h * 0.5,
+                    );
+                    if tr.pick.jumps.iter().any(|jump| {
+                        jump.path_id == item.loc.path_id
+                            && jump.creation_seq == item.loc.creation_seq
+                            && state
+                                .elements()
+                                .get(&jump.event.element_id)
+                                .and_then(|element| element.jumps.as_ref())
+                                .is_some_and(|targets| targets.revision == jump.event.revision)
+                            && jump.regions.iter().any(|rect| rect.contains(mx, my))
+                    }) {
+                        continue;
+                    }
+                }
                 let (ax, ay) = item
                     .to_device
                     .transform_point(item.local.x + x, item.local.y);
@@ -3528,8 +3615,46 @@ impl App {
         }
     }
 
-    /// The VGE element table a portal path names. Empty path = the
-    /// host's own. `None` if any id along the path is gone.
+    fn activate_app_jump(&mut self, path: &[String], jump: &vge::pick::PaintedJump) {
+        if self.focused_leaf_path() != path {
+            return;
+        }
+        let Some(state) = self.vge_state_for_path(path) else {
+            return;
+        };
+        let Some(element) = state.elements().get(&jump.event.element_id) else {
+            return;
+        };
+        if state.on_alt() != jump.on_alt
+            || element.creation_seq != jump.creation_seq
+            || !element.is_visible
+            || !element.jumps.as_ref().is_some_and(|jumps| {
+                jumps.revision == jump.event.revision
+                    && jumps
+                        .targets
+                        .iter()
+                        .any(|target| target.action_id == jump.event.action_id)
+            })
+        {
+            return;
+        }
+        let mut bytes = jump.event.envelope();
+        if !path.is_empty() {
+            let Some(prt) = &mut self.prt else {
+                return;
+            };
+            if !prt.emit_input_for_path(path, &bytes) {
+                return;
+            }
+            prt.flush_pending_events();
+            bytes = prt.take_responses();
+        }
+        if let Some(pty) = &mut self.pty {
+            let _ = pty.write_all(&bytes);
+        }
+    }
+
+    /// The VGE element table a portal path names, or the host's for an empty path.
     fn vge_state_for_path(&self, path: &[String]) -> Option<&vge::VgeState> {
         if path.is_empty() {
             return self.vge.as_ref().map(|e| &e.state);
@@ -4984,6 +5109,22 @@ impl App {
             if self.modifiers.alt_key() || self.modifiers.control_key() {
                 return;
             }
+            let path = search.target_path.clone();
+            if path == self.app_jump_path
+                && s.chars().count() == 1
+                && let Some((_, jump)) = self
+                    .app_jump_labels
+                    .iter()
+                    .find(|(key, _)| s.starts_with(*key))
+            {
+                let jump = jump.clone();
+                self.activate_app_jump(&path, &jump);
+                self.search = None;
+                if let Some(window) = &self.window {
+                    window.request_redraw();
+                }
+                return;
+            }
             let hit = s
                 .chars()
                 .next()
@@ -6432,6 +6573,7 @@ impl ApplicationHandler for App {
                 } else {
                     None
                 };
+                let focus = self.focused_leaf_path();
                 let canvas = self.canvas.as_mut().unwrap();
                 canvas.set_size(size.width, size.height, 1.0);
                 // The window's ground is the terminal's background, so
@@ -6535,8 +6677,37 @@ impl ApplicationHandler for App {
                     // Jump labels, then the search input bar — both drawn
                     // last so they overlay the grid/portals/VGE chrome.
                     // Labels first so the bottom bar wins on the last row.
+                    if self.app_jump_path != focus {
+                        self.app_jump_labels.clear();
+                        self.app_jump_path = focus;
+                    }
+                    let mut reserved = HashSet::new();
+                    if !self.close_prompt
+                        && self.search.as_ref().is_some_and(|s| {
+                            s.mode.is_hints() && s.target_path == self.app_jump_path
+                        })
+                    {
+                        let previous_keys: HashSet<_> =
+                            self.app_jump_labels.iter().map(|(key, _)| *key).collect();
+                        self.app_jump_labels = draw_app_jump_labels(
+                            canvas,
+                            tr,
+                            &self.app_jump_path,
+                            &self.app_jump_labels,
+                        );
+                        reserved.extend(self.app_jump_labels.iter().map(|(key, _)| *key));
+                        // Reassign detected hints when the painted app targets
+                        // change the available keys.
+                        if reserved != previous_keys
+                            && let Some(window) = &self.window
+                        {
+                            window.request_redraw();
+                        }
+                    } else {
+                        self.app_jump_labels.clear();
+                    }
                     if let Some(search) = self.search.as_ref() {
-                        draw_jump_labels(canvas, tr, search, prt, parser);
+                        draw_jump_labels(canvas, tr, search, prt, parser, &reserved);
                         draw_search_bar(canvas, tr, search, size.width as f32, size.height as f32);
                     }
                 }

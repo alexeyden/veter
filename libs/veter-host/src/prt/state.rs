@@ -891,6 +891,27 @@ impl PrtEngine {
         self.pending_events.push((frame_type, body));
     }
 
+    /// Deliver terminal-generated input through the owning portal's reply route.
+    pub fn emit_input_for_path(&mut self, path: &[String], bytes: &[u8]) -> bool {
+        let Some((head, tail)) = path.split_first() else {
+            return false;
+        };
+        let Some(content) = self.state.current_mut().content_mut(head) else {
+            return false;
+        };
+        if tail.is_empty() {
+            self.emit_event(EVT_RAW_REPLY, raw_reply_body(head, bytes));
+        } else {
+            if !content.children.emit_input_for_path(tail, bytes) {
+                return false;
+            }
+            content.children.flush_pending_events();
+            let inner = content.children.take_responses();
+            self.emit_event(EVT_RAW_REPLY, raw_reply_body(head, &inner));
+        }
+        true
+    }
+
     /// Queue an `EVT_PORTAL_SCROLL_DELTA` (§8.11) for the leaf portal at
     /// `path` so its owning client can apply the requested relative
     /// change to the portal's scrollback offset. Positive `delta` =
@@ -5007,6 +5028,47 @@ mod tests {
             dsr_bytes, b"\x1b[3;1R",
             "DSR reply for inner should be \"\\x1b[3;1R\" (row 3, col 1)"
         );
+    }
+
+    #[test]
+    fn jump_activation_reaches_the_nested_portal_as_input() {
+        let mut engine = PrtEngine::new();
+        dispatch_one(
+            &mut engine,
+            CMD_CREATE_PORTAL,
+            1,
+            &make_create_body("outer", 80, 24),
+        );
+        let content = engine.state.current_mut().content_mut("outer").unwrap();
+        dispatch_one(
+            &mut content.children,
+            CMD_CREATE_PORTAL,
+            1,
+            &make_create_body("inner", 40, 12),
+        );
+        let event = vge_protocol::jump::JumpActivated {
+            element_id: "vmd.page".into(),
+            revision: 42,
+            action_id: 17,
+        };
+        let wire = event.envelope();
+        assert!(engine.emit_input_for_path(&["outer".into(), "inner".into()], &wire));
+        engine.flush_pending_events();
+        let reply = engine.take_responses();
+        let unwrap = |bytes: &[u8], id: &str| {
+            let out = ApcStream::with_marker(*MARKER_T2C).feed(bytes);
+            let mut reader = Reader::new(out.payloads().next().unwrap());
+            reader.u8().unwrap();
+            reader.u32().unwrap();
+            assert_eq!(reader.u8().unwrap(), EVT_RAW_REPLY);
+            assert_eq!(reader.u32().unwrap(), 0);
+            let len = reader.u32().unwrap() as usize;
+            let mut body = Reader::new(reader.take(len).unwrap());
+            assert!(reader.at_end());
+            assert_eq!(body.string().unwrap(), id);
+            body.bytes().unwrap().to_vec()
+        };
+        assert_eq!(unwrap(&unwrap(&reply, "outer"), "inner"), wire);
     }
 
     /// `set_portal_auto_reply(false)` is what a session daemon uses

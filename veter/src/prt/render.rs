@@ -70,7 +70,7 @@ pub fn render_layers<T: Renderer>(
     prt_state: &PrtState,
     top_of_live_screen: i64,
     screen_rows: u16,
-    _screen_cols: u16,
+    screen_cols: u16,
     scrollback: usize,
     portal_selection: Option<&PortalSelectionCtx>,
     search_overlay: Option<&PortalSearchCtx>,
@@ -102,7 +102,13 @@ pub fn render_layers<T: Renderer>(
     // unfocused per §13.5).
     let focus_chain = prt_state.focus_chain();
 
-    let host_ctx = vge::render::PickCtx::host(vge_state.on_alt(), vge_selection, vge_hints);
+    let mut host_ctx = vge::render::PickCtx::host(vge_state.on_alt(), vge_selection, vge_hints);
+    host_ctx.clip = vge::pick::PickRect::new(
+        0.0,
+        0.0,
+        screen_cols as f32 * cell_w,
+        screen_rows as f32 * cell_h,
+    );
 
     for (_, _, layer) in layers {
         match layer {

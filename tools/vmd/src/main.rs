@@ -193,6 +193,8 @@ struct App {
     pending_open: Option<String>,
 
     encoding: Encoding,
+    max_jump_regions: u32,
+    jump_revision: u32,
     modal_live: Vec<String>,
     needs_rebuild: bool,
     dirty: Dirty,
@@ -247,6 +249,8 @@ impl App {
             message: None,
             pending_open: None,
             encoding: Encoding::Raw,
+            max_jump_regions: 0,
+            jump_revision: 0,
             modal_live: Vec::new(),
             needs_rebuild: true,
             dirty: Dirty::all(),
@@ -532,6 +536,17 @@ impl App {
     }
 
     fn on_event(&mut self, ev: Event) {
+        if let Event::JumpActivated(event) = ev {
+            if matches!(self.mode, Mode::Normal)
+                && event.element_id == ID_PAGE
+                && event.revision == self.jump_revision
+                && !self.needs_rebuild
+                && !self.dirty.page
+            {
+                self.follow(event.action_id as usize);
+            }
+            return;
+        }
         match &mut self.mode {
             Mode::Normal => self.normal_key(ev),
             Mode::Search(_) => self.search_key(ev),
@@ -952,9 +967,55 @@ impl App {
         }
     }
 
+    fn jump_targets(&self) -> vge_protocol::jump::JumpTargets {
+        use vge_protocol::jump::{JumpTarget, JumpTargets};
+        let view = self.view();
+        let mut targets = std::collections::BTreeMap::<u32, Vec<_>>::new();
+        if matches!(self.mode, Mode::Normal) {
+            let mut budget = self.max_jump_regions;
+            for (_, row) in render::visible(&self.layout, &view) {
+                let y = view.y_of(row.top);
+                let h = row.height * self.zoom;
+                if y + h <= 0.0 || y >= view.content_h || budget == 0 {
+                    continue;
+                }
+                for run in row.runs().iter().filter(|run| run.link.is_some()) {
+                    let w = run.width() * self.zoom;
+                    if w <= 0.0 || budget == 0 {
+                        continue;
+                    }
+                    let offset = match run.align {
+                        vge_protocol::Align::Left => 0.0,
+                        vge_protocol::Align::Center => w * 0.5,
+                        vge_protocol::Align::Right => w,
+                    };
+                    targets
+                        .entry(run.link.unwrap() as u32)
+                        .or_default()
+                        .push(vge_protocol::Rect {
+                            x: view.x_of(run.x) - offset,
+                            y,
+                            w,
+                            h,
+                        });
+                    budget -= 1;
+                }
+            }
+        }
+        JumpTargets {
+            revision: self.jump_revision,
+            targets: targets
+                .into_iter()
+                .map(|(action_id, regions)| JumpTarget { action_id, regions })
+                .collect(),
+        }
+    }
+
     fn render(&mut self, out: &mut impl Write) -> Result<()> {
         let mut cmds: Vec<(VgeCommand, u32)> = Vec::new();
 
+        let publish_jumps = self.max_jump_regions != 0
+            && (self.needs_rebuild || self.dirty.page || self.dirty.modal);
         if self.needs_rebuild {
             self.needs_rebuild = false;
             self.modal_live.clear();
@@ -1022,6 +1083,16 @@ impl App {
                 self.modal_live.push(element.id.clone());
                 cmds.push((VgeCommand::CreateElement(element), REQ_ID_NO_RESPONSE));
             }
+        }
+        if publish_jumps {
+            self.jump_revision = self.jump_revision.wrapping_add(1);
+            cmds.push((
+                VgeCommand::SetJumpTargets {
+                    id: ID_PAGE.into(),
+                    jumps: self.jump_targets(),
+                },
+                REQ_ID_NO_RESPONSE,
+            ));
         }
         self.dirty = Dirty::default();
 
@@ -1390,6 +1461,7 @@ fn main() -> Result<()> {
         args.zoom,
         args.measure,
     );
+    app.max_jump_regions = probe.max_jump_regions_per_element;
     app.encoding = choose_encoding(probe.supported_image_encodings, is_ssh_session(), 88.0);
 
     let mut parser = InputParser::disambiguated();

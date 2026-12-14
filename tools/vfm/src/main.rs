@@ -2391,7 +2391,7 @@ mod tests {
             col: x as u16,
             row: y as u16,
         };
-        app.on_event(click);
+        app.on_event(click.clone());
         assert_eq!(app.cursor, 1);
         app.on_event(click);
         assert!(app.pending_open.is_some(), "second click queued an open");

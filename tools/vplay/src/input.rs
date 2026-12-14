@@ -494,6 +494,7 @@ mod tests {
             max_images: 1024,
             supported_image_encodings: 0x03,
             max_nesting_depth: 8,
+            max_jump_regions_per_element: 0,
         };
         let mut frames = Vec::new();
         append_frame(&mut frames, vge_protocol::frame::RSP_PROBE, 1, &body.encode());

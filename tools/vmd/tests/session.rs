@@ -91,6 +91,7 @@ fn probe_response() -> Vec<u8> {
         max_images: 1024,
         supported_image_encodings: 0x03,
         max_nesting_depth: 16,
+        max_jump_regions_per_element: vge_protocol::jump::MAX_JUMP_REGIONS,
     }
     .encode();
     let mut frames = Vec::new();
@@ -442,4 +443,65 @@ fn the_keyboard_flag_is_pushed_on_our_screen_and_handed_back() {
         0,
         "left its flag on the alt screen for the next program"
     );
+}
+
+#[test]
+fn a_wrapped_link_invokes_its_action_over_the_pty() {
+    use vge_protocol::jump::JumpActivated;
+
+    let source = write_doc("jump-source.md");
+    let caption = "installation guide ".repeat(10);
+    std::fs::write(
+        &source,
+        format!("# Jump Source\n\n[{caption}](jump-destination.md)\n"),
+    )
+    .unwrap();
+    let destination = write_doc("jump-destination.md");
+    std::fs::write(destination, "# Jump Destination\n").unwrap();
+    let (mut terminal, mut child) = run(&source);
+    let engine = replay(&terminal.seen);
+    let mut restored = VgeEngine::new((CELL_W, CELL_H), 1.0);
+    restored
+        .restore_from_binary_snapshot(&engine.binary_snapshot())
+        .unwrap();
+    let jumps = restored.state.elements()["vmd.page"]
+        .jumps
+        .as_ref()
+        .unwrap();
+    assert_eq!(jumps.targets.len(), 1);
+    assert!(jumps.targets[0].regions.len() > 1);
+
+    let activation = JumpActivated {
+        element_id: "vmd.page".into(),
+        revision: jumps.revision,
+        action_id: jumps.targets[0].action_id,
+    };
+    terminal.send(
+        &JumpActivated {
+            revision: activation.revision.wrapping_sub(1),
+            ..activation.clone()
+        }
+        .envelope(),
+    );
+    // Request a redraw after the stale event and wait for its output as
+    // a synchronization point before inspecting which document is open.
+    let before = envelopes(&terminal.seen);
+    terminal.send(b"+");
+    terminal.wait_for("the zoom redraw", |bytes| envelopes(bytes) > before);
+    let engine = replay(&terminal.seen);
+    let jumps = engine.state.elements()["vmd.page"].jumps.as_ref().unwrap();
+    assert_eq!(jumps.targets[0].action_id, activation.action_id);
+    terminal.send(
+        &JumpActivated {
+            revision: jumps.revision,
+            ..activation
+        }
+        .envelope(),
+    );
+    terminal.wait_for("the link destination", |bytes| {
+        String::from_utf8_lossy(bytes).contains("Jump Destination")
+    });
+
+    terminal.send(b"q");
+    assert!(wait_for_exit(&mut child).success());
 }

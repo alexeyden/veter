@@ -63,11 +63,11 @@ pub struct View {
 
 impl View {
     /// Page-local y of a document position, in cells.
-    fn y_of(&self, top_em: f32) -> f32 {
+    pub(crate) fn y_of(&self, top_em: f32) -> f32 {
         top_em * self.zoom - self.scroll
     }
 
-    fn x_of(&self, x_em: f32) -> f32 {
+    pub(crate) fn x_of(&self, x_em: f32) -> f32 {
         self.content_x + x_em * self.zoom
     }
 
@@ -210,7 +210,10 @@ pub fn page(
 /// shares its item's first row — so this is a linear scan with an early
 /// exit rather than a binary search over an ordering that does not
 /// quite hold.
-fn visible<'a>(layout: &'a Layout, view: &View) -> impl Iterator<Item = (usize, &'a Row)> {
+pub(crate) fn visible<'a>(
+    layout: &'a Layout,
+    view: &View,
+) -> impl Iterator<Item = (usize, &'a Row)> {
     let top = view.scroll / view.zoom;
     let bottom = (view.scroll + view.content_h) / view.zoom;
     layout

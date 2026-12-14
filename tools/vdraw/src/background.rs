@@ -254,6 +254,7 @@ mod tests {
             max_images: 16,
             supported_image_encodings: 0x01,
             max_nesting_depth: 8,
+            max_jump_regions_per_element: 0,
         }
     }
 

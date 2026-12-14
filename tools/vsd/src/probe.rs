@@ -497,6 +497,7 @@ mod tests {
             max_image_bytes: 1 << 20,
             max_images: 64,
             supported_image_encodings: 0b0111,
+            max_jump_regions_per_element: 0,
             max_nesting_depth: 8,
         };
         let mut frames = Vec::new();

@@ -444,6 +444,11 @@ pub enum Command {
     /// topmost `DrawText` / `DrawImage` under it, scoped to the
     /// sender's own elements.
     QueryHit { point: Point },
+    /// Replace the named element's app jump targets (§16).
+    SetJumpTargets {
+        id: String,
+        jumps: crate::jump::JumpTargets,
+    },
 }
 
 const MAX_ID_BYTES: usize = 64;
@@ -999,6 +1004,14 @@ pub fn parse(frame_type: u8, body: &[u8]) -> Result<Command, u16> {
                 return Err(ERR_BAD_PAYLOAD);
             }
             Ok(Command::UpdateSize { id, new_size })
+        }
+        CMD_SET_JUMP_TARGETS => {
+            let id = read_id(&mut r, false)?;
+            let jumps = crate::jump::JumpTargets::read(&mut r)?;
+            if !r.at_end() {
+                return Err(ERR_BAD_PAYLOAD);
+            }
+            Ok(Command::SetJumpTargets { id, jumps })
         }
         CMD_QUERY_HIT => {
             let point = r.point()?;

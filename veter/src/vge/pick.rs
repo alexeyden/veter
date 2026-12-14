@@ -443,6 +443,15 @@ pub struct PickHit<'a> {
 
 /// The per-frame index. Items are appended in paint order, so the last
 /// one containing a point is the visually topmost.
+#[derive(Clone)]
+pub struct PaintedJump {
+    pub path_id: u16,
+    pub on_alt: bool,
+    pub creation_seq: u64,
+    pub event: vge_protocol::jump::JumpActivated,
+    pub regions: Vec<PickRect>,
+}
+
 #[derive(Default)]
 pub struct PickList {
     /// Portal paths, interned so an item stays a fixed-size POD.
@@ -459,6 +468,7 @@ pub struct PickList {
     /// order they were pushed. See [`PickKind::Text::stops`].
     text_stops: Vec<Vec<(u32, f32)>>,
     items: Vec<PickItem>,
+    pub jumps: Vec<PaintedJump>,
 }
 
 impl PickList {
@@ -468,6 +478,7 @@ impl PickList {
             path_origins: vec![(0.0, 0.0)],
             text_stops: Vec::new(),
             items: Vec::new(),
+            jumps: Vec::new(),
         }
     }
 
@@ -478,6 +489,7 @@ impl PickList {
         self.path_origins.truncate(1);
         self.text_stops.clear();
         self.items.clear();
+        self.jumps.clear();
     }
 
     /// Record one run's character boundaries, returning the id to put

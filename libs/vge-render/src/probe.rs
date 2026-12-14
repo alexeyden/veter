@@ -29,6 +29,7 @@ pub struct ProbeData {
     /// Bitmask: 0x01 = Raw RGBA8, 0x02 = WebP.
     pub supported_image_encodings: u8,
     pub max_nesting_depth: u8,
+    pub max_jump_regions_per_element: u32,
 }
 
 /// Recommended defaults from `doc/vector-graphics-extension.md` §11.
@@ -59,6 +60,7 @@ pub fn from_environment() -> Option<ProbeData> {
         cell_pixel_width: ws.ws_xpixel / ws.ws_col,
         cell_pixel_height: ws.ws_ypixel / ws.ws_row,
         scale_factor: None,
+        max_jump_regions_per_element: 0,
         max_image_bytes: limit_key(&limits, "mib").unwrap_or(DEFAULT_MAX_IMAGE_BYTES as u64) as u32,
         max_images: limit_key(&limits, "mi").unwrap_or(DEFAULT_MAX_IMAGES as u64) as u32,
         supported_image_encodings: limit_key(&limits, "enc")
@@ -188,6 +190,7 @@ pub fn parse_probe_payload(payload: &[u8]) -> Result<ProbeData> {
         max_images,
         supported_image_encodings,
         max_nesting_depth,
+        max_jump_regions_per_element: r.u32().unwrap_or(0),
     })
 }
 
