@@ -871,6 +871,9 @@ impl HostThemePalette {
 mod kitty;
 
 pub struct VgeEngine {
+    // Transient GUI state. Neither authorization nor requests survive a snapshot.
+    url_gesture: Option<(std::time::Instant, String)>,
+    pending_url: Option<String>,
     kitty_upload: Option<kitty::Upload>,
     apc: ApcStream,
     pub state: VgeState,
@@ -949,6 +952,25 @@ pub struct VgeEngine {
 }
 
 impl VgeEngine {
+    /// Allow a single application response to an explicit user gesture.
+    pub fn authorize_url(&mut self, source: &str) {
+        self.url_gesture = Some((std::time::Instant::now(), source.to_owned()));
+        self.pending_url = None;
+    }
+
+    pub fn take_open_url(&mut self) -> Option<String> {
+        let url = self.pending_url.take()?;
+        let (at, source) = self.url_gesture.take()?;
+        if at.elapsed().as_secs() >= 60 {
+            return None;
+        }
+        // Public targets may only reopen the exact URL selected by the user.
+        if vge_protocol::jump::web_url(&source) && source != url {
+            return None;
+        }
+        Some(url)
+    }
+
     pub fn new(cell_px: (u16, u16), scale_factor: f32) -> Self {
         let limits = Limits::default();
         Self {
@@ -970,6 +992,8 @@ impl VgeEngine {
             scale_factor,
             top_of_live_screen: 0,
             marker_scan_floor: 0,
+            url_gesture: None,
+            pending_url: None,
             pending_response_bytes: Vec::new(),
             pending_uploads: HashMap::new(),
             pending_image_deletes: Vec::new(),
@@ -1148,6 +1172,8 @@ impl VgeEngine {
     /// The installing half of [`Self::restore_from_binary_snapshot`].
     pub fn install_binary_snapshot(&mut self, decoded: crate::vge::snapshot::VgeSnapshot) {
         self.state = decoded.0.state;
+        self.url_gesture = None;
+        self.pending_url = None;
         // Cell metrics are the *receiver's*, and are deliberately not
         // taken from the snapshot — the same rule PRT already applies
         // to `portal_auto_reply` and `vft_relay`. The sender's are
@@ -1705,6 +1731,12 @@ impl VgeEngine {
                 } else {
                     self.cmd_delete_element(&id)
                 }
+            }
+            Command::OpenUrl { url } => {
+                if self.url_gesture.is_some() && self.pending_url.is_none() {
+                    self.pending_url = Some(url);
+                }
+                Ok(Vec::new())
             }
             Command::SetJumpTargets { id, jumps } => {
                 let element = self
@@ -2768,6 +2800,30 @@ mod tests {
             i += 1;
         }
         out
+    }
+
+    #[test]
+    fn open_url_requires_a_fresh_gesture_in_this_engine() {
+        let mut engine = VgeEngine::new((9, 20), 1.0);
+        let url = "https://example.test/";
+        let request = vge_protocol::encode::build_envelope(&[(
+            vge_protocol::command::Command::OpenUrl { url: url.into() },
+            REQ_ID_NO_RESPONSE,
+        )]);
+        engine.process_pty_chunk(&request);
+        assert!(engine.take_open_url().is_none());
+        engine.authorize_url("https://different.test/");
+        engine.process_pty_chunk(&request);
+        assert!(engine.take_open_url().is_none());
+        engine.authorize_url(url);
+        engine.process_pty_chunk(&request);
+        assert_eq!(engine.take_open_url().as_deref(), Some(url));
+        engine.process_pty_chunk(&request);
+        assert!(engine.take_open_url().is_none());
+        engine.authorize_url(url);
+        engine.process_pty_chunk(&request);
+        engine.restore_from_binary_snapshot(&engine.binary_snapshot()).unwrap();
+        assert!(engine.take_open_url().is_none());
     }
 
     #[test]

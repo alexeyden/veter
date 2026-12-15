@@ -464,8 +464,13 @@ fn render_element<T: Renderer>(
                     event: vge_protocol::jump::JumpActivated {
                         element_id: id.clone(),
                         revision: jumps.revision,
-                        action_id: target.action_id,
+                        url: target.url.clone(),
+                        mode: vge_protocol::jump::ActivationMode::Default,
+                        position: vge_protocol::Point { x: 0., y: 0. },
                     },
+                    to_device: transform,
+                    origin: (ox, oy),
+                    cell: (cell_w, cell_h),
                     regions,
                 });
             }

@@ -130,6 +130,7 @@ enum Mode {
     Outline(Picker<usize>),
     /// Open a link.
     Links(Picker<usize>),
+    Actions(usize, Picker<usize>),
     Help {
         modal: ScrollModal,
         offset: u32,
@@ -191,6 +192,8 @@ struct App {
     /// A URL for the event loop to hand to the desktop; `main` owns the
     /// process spawning, not the App.
     pending_open: Option<String>,
+    host_open: Option<String>,
+    copy_url: Option<String>,
 
     encoding: Encoding,
     max_jump_regions: u32,
@@ -248,6 +251,8 @@ impl App {
             history: Vec::new(),
             message: None,
             pending_open: None,
+            host_open: None,
+            copy_url: None,
             encoding: Encoding::Raw,
             max_jump_regions: 0,
             jump_revision: 0,
@@ -543,11 +548,20 @@ impl App {
                 && !self.needs_rebuild
                 && !self.dirty.page
             {
-                if matches!(
-                    self.jump_action(event.action_id as usize),
-                    vge_protocol::jump::JumpAction::Client
-                ) {
-                    self.follow(event.action_id as usize);
+                if let Some(i) = (0..self.doc.links.len()).find(|&i| self.jump_url(i) == event.url)
+                {
+                    if event.mode == vge_protocol::jump::ActivationMode::Context {
+                        let items = vec![
+                            PickerItem::new("Open", event.url.clone(), 0),
+                            PickerItem::new("Copy link", self.doc.links[i].url.clone(), 1),
+                        ];
+                        self.set_mode(Mode::Actions(
+                            i,
+                            Picker::new("Link", FilterMode::Whole, items),
+                        ));
+                    } else if !vge_protocol::jump::web_url(&event.url) {
+                        self.follow(i);
+                    }
                 }
             }
             return;
@@ -555,7 +569,7 @@ impl App {
         match &mut self.mode {
             Mode::Normal => self.normal_key(ev),
             Mode::Search(_) => self.search_key(ev),
-            Mode::Outline(_) | Mode::Links(_) => self.picker_key(ev),
+            Mode::Actions(_, _) | Mode::Outline(_) | Mode::Links(_) => self.picker_key(ev),
             Mode::Help { .. } => self.help_key(ev),
         }
     }
@@ -647,7 +661,7 @@ impl App {
     fn picker_key(&mut self, ev: Event) {
         let outcome = match &mut self.mode {
             Mode::Outline(p) => p.feed_event(ev),
-            Mode::Links(p) => p.feed_event(ev),
+            Mode::Links(p) | Mode::Actions(_, p) => p.feed_event(ev),
             _ => return,
         };
         match outcome {
@@ -655,6 +669,20 @@ impl App {
             PickerOutcome::Redraw => self.dirty.modal = true,
             PickerOutcome::Cancel => self.set_mode(Mode::Normal),
             PickerOutcome::Commit => {
+                if let Mode::Actions(index, picker) = &self.mode {
+                    let i = *index;
+                    let action = picker.current_item().map(|x| x.payload);
+                    self.set_mode(Mode::Normal);
+                    match action {
+                        Some(0) if vge_protocol::jump::web_url(&self.jump_url(i)) => {
+                            self.host_open = Some(self.jump_url(i))
+                        }
+                        Some(0) => self.follow(i),
+                        Some(1) => self.copy_url = Some(self.doc.links[i].url.clone()),
+                        _ => {}
+                    }
+                    return;
+                }
                 let chosen = match &self.mode {
                     Mode::Outline(p) => p.current_item().map(|i| (true, i.payload)),
                     Mode::Links(p) => p.current_item().map(|i| (false, i.payload)),
@@ -957,7 +985,7 @@ impl App {
                 Some(editor.cursor),
                 ORDER_MODAL,
             )],
-            Mode::Outline(picker) | Mode::Links(picker) => {
+            Mode::Actions(_, picker) | Mode::Outline(picker) | Mode::Links(picker) => {
                 engine.picker(id, self.cols, self.rows, picker, px, ORDER_MODAL)
             }
             Mode::Help { modal, offset } => engine.scroll_modal(
@@ -972,13 +1000,13 @@ impl App {
         }
     }
 
-    fn jump_action(&self, index: usize) -> vge_protocol::jump::JumpAction {
-        use vge_protocol::jump::JumpAction;
-        self.doc
-            .links
-            .get(index)
-            .and_then(|link| JumpAction::web(link.url.trim()))
-            .unwrap_or(JumpAction::Client)
+    fn jump_url(&self, index: usize) -> String {
+        let url = self.doc.links[index].url.trim();
+        if vge_protocol::jump::web_url(url) {
+            url.into()
+        } else {
+            format!("vmd://link/{index}")
+        }
     }
 
     fn jump_targets(&self) -> vge_protocol::jump::JumpTargets {
@@ -1021,8 +1049,7 @@ impl App {
             targets: targets
                 .into_iter()
                 .map(|(action_id, regions)| JumpTarget {
-                    action_id,
-                    action: self.jump_action(action_id as usize),
+                    url: self.jump_url(action_id as usize),
                     regions,
                 })
                 .collect(),
@@ -1101,6 +1128,18 @@ impl App {
                 self.modal_live.push(element.id.clone());
                 cmds.push((VgeCommand::CreateElement(element), REQ_ID_NO_RESPONSE));
             }
+        }
+        if let Some(url) = self.host_open.take() {
+            cmds.push((VgeCommand::OpenUrl { url }, REQ_ID_NO_RESPONSE));
+        }
+        if let Some(value) = self.copy_url.take() {
+            use base64::Engine;
+            write!(
+                out,
+                "\x1b]52;c;{}\x1b\\",
+                base64::engine::general_purpose::STANDARD.encode(value)
+            )?;
+            out.flush()?;
         }
         if publish_jumps {
             self.jump_revision = self.jump_revision.wrapping_add(1);

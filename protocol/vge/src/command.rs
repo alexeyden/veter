@@ -444,6 +444,7 @@ pub enum Command {
     /// topmost `DrawText` / `DrawImage` under it, scoped to the
     /// sender's own elements.
     QueryHit { point: Point },
+    OpenUrl { url: String },
     /// Replace the named element's app jump targets (§16).
     SetJumpTargets {
         id: String,
@@ -1004,6 +1005,13 @@ pub fn parse(frame_type: u8, body: &[u8]) -> Result<Command, u16> {
                 return Err(ERR_BAD_PAYLOAD);
             }
             Ok(Command::UpdateSize { id, new_size })
+        }
+        CMD_OPEN_URL => {
+            let url = r.string()?;
+            if !r.at_end() || !crate::jump::valid_url(url) {
+                return Err(ERR_BAD_PAYLOAD);
+            }
+            Ok(Command::OpenUrl { url: url.into() })
         }
         CMD_SET_JUMP_TARGETS => {
             let id = read_id(&mut r, false)?;

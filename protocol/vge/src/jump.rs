@@ -17,31 +17,32 @@ pub struct JumpTargets {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
 pub struct JumpTarget {
-    pub action_id: u32,
-    pub action: JumpAction,
+    pub url: String,
     pub regions: Vec<Rect>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
-#[cfg_attr(feature = "schemars", derive(schemars::JsonSchema))]
-pub enum JumpAction {
-    Client,
-    Web(String),
-    Image(String),
+pub fn valid_url(value: &str) -> bool {
+    let Some((scheme, rest)) = value.split_once(':') else {
+        return false;
+    };
+    value.len() <= 8192
+        && !rest.is_empty()
+        && scheme
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_alphabetic)
+        && scheme
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'-' | b'.'))
+        && !value.chars().any(|c| c.is_control() || c.is_whitespace())
 }
 
-impl JumpAction {
-    /// Keep the wire crate dependency free. The GUI also parses the URL
-    /// and checks its host before invoking the desktop browser.
-    pub fn web(value: &str) -> Option<Self> {
-        let (scheme, rest) = value.split_once("://")?;
-        (value.len() <= 8192
-            && (scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("http"))
-            && !rest.is_empty()
-            && !value.chars().any(|c| c.is_control() || c.is_whitespace()))
-        .then(|| Self::Web(value.to_owned()))
-    }
+pub fn web_url(value: &str) -> bool {
+    valid_url(value)
+        && value.split_once("://").is_some_and(|(scheme, rest)| {
+            (scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https"))
+                && !rest.is_empty()
+        })
 }
 
 impl JumpTargets {
@@ -49,18 +50,7 @@ impl JumpTargets {
         w.u32(self.revision);
         w.varu(self.targets.len() as u64);
         for target in &self.targets {
-            w.u32(target.action_id);
-            match &target.action {
-                JumpAction::Client => w.u8(0),
-                JumpAction::Web(url) => {
-                    w.u8(1);
-                    w.str(url);
-                }
-                JumpAction::Image(id) => {
-                    w.u8(2);
-                    w.str(id);
-                }
-            }
+            w.str(&target.url);
             w.varu(target.regions.len() as u64);
             for rect in &target.regions {
                 for value in [rect.x, rect.y, rect.w, rect.h] {
@@ -79,23 +69,13 @@ impl JumpTargets {
             return Err(bad());
         }
         let mut targets = Vec::new();
-        let mut ids = std::collections::HashSet::new();
         for _ in 0..count {
-            let action_id = r.u32()?;
-            let action = match r.u8()? {
-                0 => JumpAction::Client,
-                1 => JumpAction::web(r.string()?).ok_or_else(bad)?,
-                2 => {
-                    let id = r.string()?;
-                    if !(1..=64).contains(&id.len()) {
-                        return Err(bad());
-                    }
-                    JumpAction::Image(id.to_owned())
-                }
-                _ => return Err(bad()),
-            };
+            let url = r.string()?;
+            if !valid_url(url) {
+                return Err(bad());
+            }
             let count = r.varu()?;
-            if count == 0 || count > budget || !ids.insert(action_id) {
+            if count == 0 || count > budget {
                 return Err(bad());
             }
             budget -= count;
@@ -113,8 +93,7 @@ impl JumpTargets {
                 regions.push(rect);
             }
             targets.push(JumpTarget {
-                action_id,
-                action,
+                url: url.into(),
                 regions,
             });
         }
@@ -122,11 +101,20 @@ impl JumpTargets {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ActivationMode {
+    Default,
+    Context,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct JumpActivated {
     pub element_id: String,
     pub revision: u32,
-    pub action_id: u32,
+    pub url: String,
+    pub mode: ActivationMode,
+    pub position: crate::codec::Point,
 }
 
 impl JumpActivated {
@@ -135,7 +123,10 @@ impl JumpActivated {
         let mut body = Writer::new();
         body.str(&self.element_id);
         body.u32(self.revision);
-        body.u32(self.action_id);
+        body.str(&self.url);
+        body.u8(self.mode as u8);
+        body.f32(self.position.x);
+        body.f32(self.position.y);
         let mut frames = Vec::new();
         append_frame(&mut frames, JUMP_ACTIVATED, 0, &body.buf);
         wrap_t2c_envelope(&frames)
@@ -154,9 +145,19 @@ impl JumpActivated {
         let event = Self {
             element_id: r.string().ok()?.to_owned(),
             revision: r.u32().ok()?,
-            action_id: r.u32().ok()?,
+            url: r.string().ok()?.into(),
+            mode: match r.u8().ok()? {
+                0 => ActivationMode::Default,
+                1 => ActivationMode::Context,
+                _ => return None,
+            },
+            position: r.point().ok()?,
         };
-        r.at_end().then_some(event)
+        (r.at_end()
+            && valid_url(&event.url)
+            && event.position.x.is_finite()
+            && event.position.y.is_finite())
+        .then_some(event)
     }
 }
 
@@ -164,42 +165,30 @@ impl JumpActivated {
 mod tests {
     use super::*;
     #[test]
-    fn typed_actions_roundtrip_and_reject_non_web_schemes() {
-        let mut jumps = JumpTargets {
-            revision: 4,
-            targets: [
-                JumpAction::Client,
-                JumpAction::Web("https://example.org/a?b=c".into()),
-                JumpAction::Image("img1".into()),
-            ]
-            .into_iter()
-            .enumerate()
-            .map(|(i, action)| JumpTarget {
-                action_id: i as u32,
-                action,
-                regions: vec![Rect {
-                    x: 0.,
-                    y: 0.,
-                    w: 1.,
-                    h: 1.,
+    fn url_roundtrip() {
+        for url in ["paper://file/17", "https://example.test/a?b=c"] {
+            let mut jumps = JumpTargets {
+                revision: 4,
+                targets: vec![JumpTarget {
+                    url: url.into(),
+                    regions: vec![Rect {
+                        x: 0.,
+                        y: 1.,
+                        w: 2.,
+                        h: 3.,
+                    }],
                 }],
-            })
-            .collect(),
-        };
-        let mut w = Writer::new();
-        jumps.write(&mut w);
-        assert_eq!(JumpTargets::read(&mut Reader::new(&w.buf)).unwrap(), jumps);
-        for invalid in [
-            "file:///etc/hosts",
-            "javascript:alert(1)",
-            "https://x\n",
-            "--help",
-            "http://",
-        ] {
-            jumps.targets[1].action = JumpAction::Web(invalid.into());
+            };
+            let mut w = Writer::new();
+            jumps.write(&mut w);
+            assert_eq!(JumpTargets::read(&mut Reader::new(&w.buf)).unwrap(), jumps);
+            jumps.targets[0].url = "no scheme".into();
             let mut w = Writer::new();
             jumps.write(&mut w);
             assert!(JumpTargets::read(&mut Reader::new(&w.buf)).is_err());
         }
+        assert!(!web_url("file:///tmp/file"));
+        assert!(!valid_url("a:b\n"));
+        assert!(web_url("HTTPS://example.test"));
     }
 }

@@ -5049,7 +5049,9 @@ mod tests {
         let event = vge_protocol::jump::JumpActivated {
             element_id: "vmd.page".into(),
             revision: 42,
-            action_id: 17,
+            url: "paper://file/17".into(),
+            mode: vge_protocol::jump::ActivationMode::Context,
+            position: vge_protocol::Point { x: 2.5, y: 3.25 },
         };
         let wire = event.envelope();
         assert!(engine.emit_input_for_path(&["outer".into(), "inner".into()], &wire));

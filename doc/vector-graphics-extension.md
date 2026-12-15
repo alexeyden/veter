@@ -223,6 +223,7 @@ later sections.
 | 0x10 | UpdateTransform    | §9.12        |
 | 0x11 | QueryHit           | §15          |
 | 0x12 | SetJumpTargets     | §16          |
+| 0x13 | OpenURL            | §16.1        |
 
 `0x0E` is **retired**. It was `ClearAll`, whose job is now done by
 `DeleteElement` with an empty prefix (§6.2, §6.7).
@@ -2036,25 +2037,19 @@ string  element_id
 u32     revision
 varu    target_count
 repeat target_count:
-    u32   action_id
-    u8    action_kind
-    string destination      # only for kinds 1 and 2
-    varu  region_count
-    rect  regions[region_count]
+    string url
+    varu   region_count
+    rect   regions[region_count]
 ```
 
-Kind 0 asks the client to handle the action. Kind 1 opens an HTTP or
-HTTPS URL (up to 8192 bytes) in the terminal user's browser. Kind 2 opens
-a PNG of an uploaded image in the same pane. Its destination is an image
-ID (1–64 bytes). The terminal never interprets a destination as a local
-file path. Only an explicit badge selection or an unmodified left click
-on a desktop target (kind 1 or 2) launches a viewer. The terminal consumes
-that click. Kind 0 keeps normal mouse handling.
+Each URL has a scheme, a nonempty scheme-specific part, no whitespace or
+control characters, and a maximum length of 8192 UTF-8 bytes. Keep URLs
+stable across redraws. Multiple targets can share a URL. An application
+can publish opaque identifiers such as `paper://image/17` without sending
+the file path.
 
-Each action ID is unique within the element and identifies an app action.
-Keep IDs stable for the same action across redraws. Use a fresh revision
-when replacing the set. Each target has at least one rectangle. All
-coordinates must be finite, and both dimensions must be positive. The
+Use a fresh revision when replacing the set. Each target has at least one
+rectangle. All coordinates must be finite and dimensions positive. The
 total rectangle count must fit the advertised cap. An empty set clears
 the declaration. The terminal validates the replacement before applying it.
 
@@ -2070,14 +2065,40 @@ or updating its text clears its targets. Clients can publish the new
 targets after the content update in the same envelope. A VSS snapshot
 preserves the declaration and its revision.
 
-When the user invokes a badge or clicks a desktop target, the terminal sends an unsolicited
-`JumpActivated` frame (type `0x06`, request ID `0`) in its own lowercase
-`vge` envelope on the declaring pane's input stream. For a portal, this
-travels through PRT `RawReply`, including each enclosing portal. The
-body is `string element_id, u32 revision, u32 action_id`. Clients should
-ignore events for superseded revisions. Dispatch kind 0 to the client
-action. For kinds 1 and 2 the event lets the client mark a link visited.
-Do not open it again. The event does not confirm viewer startup.
+In the focused pane, an unmodified left click or badge selection invokes
+the default action. An unmodified right click or Alt plus the badge key
+requests context actions. The terminal consumes both press and release
+for handled clicks. The application owns the menu and its interaction.
 
-This format replaces the original untyped target encoding and requires
-matching clients and hosts. VSS snapshots with typed targets use version 7.
+Both modes produce an unsolicited `JumpActivated` frame (type `0x06`,
+request ID `0`) in a lowercase `vge` envelope on the declaring pane's
+input stream. Each enclosing portal relays this through PRT `RawReply`.
+
+```text
+string element_id
+u32    revision
+string url
+u8     mode        # 0 default, 1 context
+point  position    # element-local cells, two f32 values
+```
+
+The position is the clicked point or the first visible fragment's badge
+origin for keyboard activation. Ignore events for superseded revisions and
+URLs outside the published set. For default HTTP(S) activation the terminal
+opens the browser immediately. The event lets the application mark the URL
+visited without opening it twice. In every other case the client decides
+what to do. Private schemes never go to the desktop's URL handler.
+
+VSS version 8 stores URL targets. Restoring version 7 preserves the sheet
+and drops its old action IDs. Clients must republish using the new format.
+
+### 16.1 OpenURL
+
+Command `0x13` carries a single `string url`. A private activation or
+context request authorizes one response in that pane within 60 seconds.
+For public web targets the URL must match the one selected. Only the
+focused renderer launches a handler. The GUI accepts HTTP(S) and asks
+the user before opening an absolute local `file:` URL. Other schemes
+are ignored. The command response only acknowledges processing. It
+does not report whether a viewer started. The grant and queued request
+are transient and are cleared on snapshot restore.

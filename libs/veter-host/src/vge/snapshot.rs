@@ -21,9 +21,10 @@ use vge_protocol::encode::{write_concrete_style, write_draw_cmd};
 
 use super::state::{Element, ElementSet, SharedTables, UploadedImage, VgeState};
 
-/// Bumped on any breaking change to the binary layout below. Readers also accept version 5.
+/// Bumped on any breaking change to the binary layout below. Readers also accept versions 5 and 7.
 ///
 /// History:
+/// - v8: URL jump targets.
 /// - v7: typed app jump actions.
 /// - v6: element jump targets and their revision.
 /// - v5: per-element tracked `marker` (§9.4) — a marker anchor is live,
@@ -36,7 +37,7 @@ use super::state::{Element, ElementSet, SharedTables, UploadedImage, VgeState};
 /// - v2: include `top_of_live_screen` so element `anchor_line` values
 ///   stay aligned with the receiving engine's line tracker.
 /// - v1: initial layout.
-pub(crate) const SNAPSHOT_KIND_VERSION: u16 = 7;
+pub(crate) const SNAPSHOT_KIND_VERSION: u16 = 8;
 
 /// Error returned when a VGE binary snapshot cannot be decoded.
 #[derive(Debug, Clone)]
@@ -139,7 +140,7 @@ pub(crate) fn decode_state(
 ) -> Result<DecodedState, SnapshotError> {
     let mut r = Reader::new(bytes);
     let kind = r.u16()?;
-    if kind != 5 && kind != SNAPSHOT_KIND_VERSION {
+    if kind != 5 && kind != 7 && kind != SNAPSHOT_KIND_VERSION {
         return Err(SnapshotError::KindVersionMismatch {
             got: kind,
             want: SNAPSHOT_KIND_VERSION,
@@ -413,7 +414,33 @@ fn decode_element(r: &mut Reader, kind: u16) -> Result<Element, SnapshotError> {
     let draw_order = r.i32()?;
     let creation_seq = r.u64()?;
     let jumps = if kind >= 6 && r.bool()? {
-        Some(vge_protocol::jump::JumpTargets::read(r)?)
+        if kind == 7 {
+            // Keep existing daemon sessions attachable. Old action IDs
+            // have no URL. Drop the hints until the client redraws.
+            r.u32()?;
+            let mut budget = u64::from(vge_protocol::jump::MAX_JUMP_REGIONS);
+            let targets = r.varu()?;
+            if targets > budget {
+                return Err(SnapshotError::BadPayload);
+            }
+            for _ in 0..targets {
+                r.u32()?;
+                match r.u8()? {
+                    0 => {}
+                    1 | 2 => { r.string()?; }
+                    _ => return Err(SnapshotError::BadPayload),
+                }
+                let count = r.varu()?;
+                if count == 0 || count > budget {
+                    return Err(SnapshotError::BadPayload);
+                }
+                budget -= count;
+                r.take(count as usize * 16)?;
+            }
+            None
+        } else {
+            Some(vge_protocol::jump::JumpTargets::read(r)?)
+        }
     } else {
         None
     };

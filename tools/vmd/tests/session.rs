@@ -447,7 +447,7 @@ fn the_keyboard_flag_is_pushed_on_our_screen_and_handed_back() {
 
 #[test]
 fn a_wrapped_link_invokes_its_action_over_the_pty() {
-    use vge_protocol::jump::{JumpAction, JumpActivated};
+    use vge_protocol::jump::{ActivationMode, JumpActivated};
 
     let source = write_doc("jump-source.md");
     let caption = "installation guide ".repeat(10);
@@ -469,17 +469,19 @@ fn a_wrapped_link_invokes_its_action_over_the_pty() {
         .as_ref()
         .unwrap();
     assert_eq!(jumps.targets.len(), 2);
-    assert_eq!(jumps.targets[0].action, JumpAction::Client);
+    assert_eq!(jumps.targets[0].url, "vmd://link/0");
     assert_eq!(
-        jumps.targets[1].action,
-        JumpAction::Web("https://example.test/guide".into())
+        jumps.targets[1].url,
+        "https://example.test/guide"
     );
     assert!(jumps.targets[0].regions.len() > 1);
 
     let activation = JumpActivated {
         element_id: "vmd.page".into(),
         revision: jumps.revision,
-        action_id: jumps.targets[0].action_id,
+        url: jumps.targets[0].url.clone(),
+        mode: ActivationMode::Default,
+        position: vge_protocol::Point { x: 0., y: 0. },
     };
     terminal.send(
         &JumpActivated {
@@ -495,7 +497,7 @@ fn a_wrapped_link_invokes_its_action_over_the_pty() {
     terminal.wait_for("the zoom redraw", |bytes| envelopes(bytes) > before);
     let engine = replay(&terminal.seen);
     let jumps = engine.state.elements()["vmd.page"].jumps.as_ref().unwrap();
-    assert_eq!(jumps.targets[0].action_id, activation.action_id);
+    assert_eq!(jumps.targets[0].url, activation.url);
     terminal.send(
         &JumpActivated {
             revision: jumps.revision,

@@ -449,6 +449,9 @@ pub struct PaintedJump {
     pub on_alt: bool,
     pub creation_seq: u64,
     pub event: vge_protocol::jump::JumpActivated,
+    pub to_device: Transform2D,
+    pub origin: (f32, f32),
+    pub cell: (f32, f32),
     pub regions: Vec<PickRect>,
 }
 

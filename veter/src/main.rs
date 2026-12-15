@@ -6,6 +6,7 @@ use veter::{clipboard, handoff, hints, prt, pty, renderer, search, ses, vft, vge
 mod config;
 mod jump_open;
 use config::{HostAction, SearchAction, SelectionAction};
+use vge_protocol::jump::ActivationMode;
 
 use std::collections::HashSet;
 use std::io::Read;
@@ -918,6 +919,7 @@ struct App {
     /// to report on a motion event.
     mouse_buttons_held: u8,
     jump_pressed: bool,
+    jump_right_pressed: bool,
     /// Last coordinate pair reported as a motion event, used to dedup
     /// so the inner program receives at most one motion event per
     /// distinct position. Keyed on what was actually *sent*, which in
@@ -2090,7 +2092,7 @@ fn draw_app_jump_labels<T: femtovg::Renderer>(
             .find(|(_, old)| {
                 old.on_alt == jump.on_alt
                     && old.event.element_id == jump.event.element_id
-                    && old.event.action_id == jump.event.action_id
+                    && old.event.url == jump.event.url
             })
             .map(|(key, _)| *key)
     });
@@ -2595,6 +2597,7 @@ impl App {
             last_click: None,
             mouse_buttons_held: 0,
             jump_pressed: false,
+            jump_right_pressed: false,
             last_motion_report: None,
             search: None,
             app_jump_path: Vec::new(),
@@ -3618,7 +3621,22 @@ impl App {
         }
     }
 
-    fn click_app_jump(&mut self) -> bool {
+    fn jump_engine(&mut self, path: &[String]) -> Option<&mut vge::VgeEngine> {
+        if path.is_empty() {
+            return self.vge.as_mut();
+        }
+        let mut set = self.prt.as_mut()?.state.current_mut();
+        for (i, id) in path.iter().enumerate() {
+            let content = set.content_mut(id)?;
+            if i + 1 == path.len() {
+                return Some(&mut content.vge);
+            }
+            set = content.children.state.current_mut();
+        }
+        None
+    }
+
+    fn click_app_jump(&mut self, mode: ActivationMode) -> bool {
         let Some(pos) = self.cursor_pos else {
             return false;
         };
@@ -3645,14 +3663,15 @@ impl App {
         else {
             return false;
         };
-        self.activate_app_jump(&path, &jump, true)
+        self.activate_app_jump(&path, &jump, mode, Some((pos.x as f32, pos.y as f32)))
     }
 
     fn activate_app_jump(
         &mut self,
         path: &[String],
         jump: &vge::pick::PaintedJump,
-        pointer: bool,
+        mode: ActivationMode,
+        pointer: Option<(f32, f32)>,
     ) -> bool {
         if self.focused_leaf_path() != path {
             return false;
@@ -3673,21 +3692,25 @@ impl App {
             .jumps
             .as_ref()
             .filter(|j| j.revision == jump.event.revision)
-            .and_then(|j| {
-                j.targets
-                    .iter()
-                    .find(|target| target.action_id == jump.event.action_id)
-            })
+            .and_then(|j| j.targets.iter().find(|target| target.url == jump.event.url))
         else {
             return false;
         };
-        // Leave application-defined mouse gestures to the application.
-        if pointer && matches!(target.action, vge_protocol::jump::JumpAction::Client) {
-            return false;
+        let mut event = jump.event.clone();
+        let first = jump.regions[0];
+        let (x, y) = pointer.unwrap_or((first.x, first.y));
+        let (x, y) = jump.to_device.inverse().transform_point(x, y);
+        event.position = vge_protocol::Point {
+            x: (x - jump.origin.0) / jump.cell.0,
+            y: (y - jump.origin.1) / jump.cell.1,
+        };
+        event.mode = mode;
+        if mode == ActivationMode::Default && vge_protocol::jump::web_url(&target.url) {
+            jump_open::launch(&target.url);
+        } else if let Some(engine) = self.jump_engine(path) {
+            engine.authorize_url(&event.url);
         }
-        jump_open::launch(state, &target.action);
-        // Notify the client even for desktop actions (e.g. visited colors).
-        let mut bytes = jump.event.envelope();
+        let mut bytes = event.envelope();
         if !path.is_empty() {
             let Some(prt) = &mut self.prt else {
                 return true;
@@ -5156,7 +5179,7 @@ impl App {
                 return;
             }
             let Some(s) = typed else { return };
-            if self.modifiers.alt_key() || self.modifiers.control_key() {
+            if self.modifiers.control_key() {
                 return;
             }
             let path = search.target_path.clone();
@@ -5168,11 +5191,19 @@ impl App {
                     .find(|(key, _)| s.starts_with(*key))
             {
                 let jump = jump.clone();
-                self.activate_app_jump(&path, &jump, false);
+                let mode = if self.modifiers.alt_key() {
+                    ActivationMode::Context
+                } else {
+                    ActivationMode::Default
+                };
+                self.activate_app_jump(&path, &jump, mode, None);
                 self.search = None;
                 if let Some(window) = &self.window {
                     window.request_redraw();
                 }
+                return;
+            }
+            if self.modifiers.alt_key() {
                 return;
             }
             let hit = s
@@ -6255,7 +6286,7 @@ impl ApplicationHandler for App {
                         self.pending_image_click = None;
                         self.jump_pressed = self.modifiers.is_empty()
                             && self.search.is_none()
-                            && self.click_app_jump();
+                            && self.click_app_jump(ActivationMode::Default);
                         if self.jump_pressed {
                             return;
                         }
@@ -6464,12 +6495,21 @@ impl ApplicationHandler for App {
                         }
                     }
                     (ElementState::Pressed, MouseButton::Right) => {
+                        self.jump_right_pressed = self.modifiers.is_empty()
+                            && self.search.is_none()
+                            && self.click_app_jump(ActivationMode::Context);
+                        if self.jump_right_pressed {
+                            return;
+                        }
                         self.mouse_buttons_held |= 4;
                         if !shift {
                             let _ = self.try_forward_mouse_button(2, true);
                         }
                     }
                     (ElementState::Released, MouseButton::Right) => {
+                        if std::mem::take(&mut self.jump_right_pressed) {
+                            return;
+                        }
                         self.mouse_buttons_held &= !4;
                         if !shift {
                             let _ = self.try_forward_mouse_button(2, false);
@@ -6861,6 +6901,10 @@ impl ApplicationHandler for App {
         self.trace
             .pass(drain_start.elapsed(), drained, pass.backlog);
         self.pty_backlog = pass.backlog;
+        let path = self.focused_leaf_path();
+        if let Some(url) = self.jump_engine(&path).and_then(|e| e.take_open_url()) {
+            jump_open::requested(&url);
+        }
         self.drain_pending_clipboard();
         self.drain_pending_window_title();
         self.drain_terminal_requests();

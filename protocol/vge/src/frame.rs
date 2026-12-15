@@ -26,6 +26,7 @@ pub const CMD_DROP_IMAGE: u8 = 0x0D;
 // 0x0E retired — was ClearAll, now DeleteElement with an empty prefix (§6.2).
 pub const CMD_UPDATE_SIZE: u8 = 0x0F;
 pub const CMD_UPDATE_TRANSFORM: u8 = 0x10;
+pub const CMD_OPEN_URL: u8 = 0x13;
 pub const CMD_SET_JUMP_TARGETS: u8 = 0x12;
 pub const CMD_QUERY_HIT: u8 = 0x11;
 

@@ -1,66 +1,46 @@
-//! Desktop actions are only dispatched by the GUI after a user gesture.
-//! Receiving a declaration or restoring a daemon snapshot never opens anything.
-use crate::vge::VgeState;
+//! Desktop dispatch runs only after a gesture in the focused pane.
 use url::Url;
-use vge_protocol::jump::JumpAction;
 
-enum DesktopTarget {
-    Web(Url),
-    Image(u32, u32, Vec<u8>),
+fn browser_url(value: &str) -> Option<Url> {
+    let url = Url::parse(value).ok()?;
+    (vge_protocol::jump::web_url(value) && url.has_host()).then_some(url)
 }
 
-fn resolve(state: &VgeState, action: &JumpAction) -> Option<DesktopTarget> {
-    match action {
-        JumpAction::Client => None,
-        JumpAction::Web(raw) => {
-            let url = Url::parse(raw).ok()?;
-            (matches!(url.scheme(), "http" | "https") && url.has_host())
-                .then_some(DesktopTarget::Web(url))
-        }
-        JumpAction::Image(id) => {
-            let image = state.shared.images.get(id)?;
-            let (w, h, bytes) = crate::crop_uploaded_image(image, None)?;
-            Some(DesktopTarget::Image(w, h, bytes))
-        }
-    }
-}
-
-fn save_png(w: u32, h: u32, bytes: &[u8]) -> image::ImageResult<tempfile::NamedTempFile> {
-    use image::ImageEncoder;
-    let mut file = tempfile::Builder::new()
-        .prefix("veter-")
-        .suffix(".png")
-        .tempfile()?;
-    image::codecs::png::PngEncoder::new(file.as_file_mut()).write_image(
-        bytes,
-        w,
-        h,
-        image::ExtendedColorType::Rgba8,
-    )?;
-    Ok(file)
-}
-
-pub fn launch(state: &VgeState, action: &JumpAction) {
-    let Some(target) = resolve(state, action) else {
-        return;
-    };
-    std::thread::spawn(move || match target {
-        DesktopTarget::Web(url) => {
+pub fn launch(value: &str) {
+    if let Some(url) = browser_url(value) {
+        std::thread::spawn(move || {
             if let Err(error) = opener::open_browser(url.as_str()) {
                 eprintln!("veter: could not open web link: {error}");
             }
-        }
-        DesktopTarget::Image(w, h, bytes) => match save_png(w, h, &bytes) {
-            Ok(file) => {
-                if let Err(error) = opener::open(file.path()) {
-                    eprintln!("veter: could not open image: {error}");
-                } else {
-                    // The launcher may return before the viewer reads the file.
-                    std::thread::sleep(std::time::Duration::from_secs(60));
-                }
+        });
+    }
+}
+
+/// A client connected over a PTY can be remote even when its parent is
+/// local (vmux, SSH, or a reattached daemon). Confirm host paths here.
+pub fn requested(value: &str) {
+    let Ok(url) = Url::parse(value) else { return };
+    if url.scheme() != "file" {
+        return launch(value);
+    }
+    let Ok(path) = url.to_file_path() else { return };
+    if !path.is_absolute() || path.to_string_lossy().chars().any(char::is_control) {
+        return;
+    }
+    std::thread::spawn(move || {
+        let reply = rfd::MessageDialog::new()
+            .set_title("Open a file on this computer?")
+            .set_description(format!(
+                "A terminal application wants to open\n{}",
+                path.display()
+            ))
+            .set_buttons(rfd::MessageButtons::YesNo)
+            .show();
+        if reply == rfd::MessageDialogResult::Yes && path.is_file() {
+            if let Err(error) = opener::open(&path) {
+                eprintln!("veter: could not open file: {error}");
             }
-            Err(error) => eprintln!("veter: could not prepare image: {error}"),
-        },
+        }
     });
 }
 
@@ -68,27 +48,16 @@ pub fn launch(state: &VgeState, action: &JumpAction) {
 mod tests {
     use super::*;
     #[test]
-    fn only_web_urls_and_uploaded_images_are_desktop_targets() {
-        let engine = crate::vge::VgeEngine::new((9, 20), 1.0);
-        let state = &engine.state;
-        for value in [
+    fn only_web_targets_open_directly() {
+        for url in [
             "file:///tmp/test",
             "javascript:alert(1)",
             "https://",
+            "paper://image/7",
             "mailto:a@b",
         ] {
-            assert!(resolve(state, &JumpAction::Web(value.into())).is_none());
+            assert!(browser_url(url).is_none());
         }
-        assert!(matches!(
-            resolve(state, &JumpAction::Web("https://example.org".into())),
-            Some(DesktopTarget::Web(_))
-        ));
-        assert!(resolve(state, &JumpAction::Client).is_none());
-        assert!(resolve(state, &JumpAction::Image("/tmp/file".into())).is_none());
-        let file = save_png(1, 1, &[1, 2, 3, 255]).unwrap();
-        assert_eq!(
-            image::open(file.path()).unwrap().into_rgba8().as_raw(),
-            &[1, 2, 3, 255]
-        );
+        assert!(browser_url("https://example.org").is_some());
     }
 }

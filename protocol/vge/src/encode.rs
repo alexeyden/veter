@@ -33,6 +33,7 @@ pub fn frame_type_for(cmd: &Command) -> u8 {
         Command::UpdateImage(_) => CMD_UPDATE_IMAGE,
         Command::UpdateSize { .. } => CMD_UPDATE_SIZE,
         Command::UpdateTransform { .. } => CMD_UPDATE_TRANSFORM,
+        Command::OpenUrl { .. } => CMD_OPEN_URL,
         Command::SetJumpTargets { .. } => CMD_SET_JUMP_TARGETS,
         Command::QueryHit { .. } => CMD_QUERY_HIT,
     }
@@ -84,6 +85,7 @@ pub fn encode_command(cmd: &Command) -> Vec<u8> {
             w.str(id);
             w.transform(transform);
         }
+        Command::OpenUrl { url } => w.str(url),
         Command::SetJumpTargets { id, jumps } => {
             w.str(id);
             jumps.write(&mut w);
