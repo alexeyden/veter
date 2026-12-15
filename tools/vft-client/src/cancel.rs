@@ -44,15 +44,19 @@ use crate::stream::{HostFrame, ResponseStream};
 /// Request id used for client-issued `CancelTransfer` frames. Response
 /// ids only need to match within a transfer's own command stream; a
 /// dedicated high value keeps it clearly distinct from the begin/ack ids.
-pub const CANCEL_REQUEST_ID: u32 = u32::MAX;
+pub const CANCEL_REQUEST_ID: u32 = u32::MAX - 1;
 
 /// Build the on-wire `CancelTransfer` envelope for `transfer_id`.
 pub fn cancel_envelope(transfer_id: &str) -> Vec<u8> {
+    cancel_with_id(transfer_id, CANCEL_REQUEST_ID)
+}
+
+fn cancel_with_id(transfer_id: &str, id: u32) -> Vec<u8> {
     build_envelope(&[(
         Command::CancelTransfer(CancelTransferBody {
             transfer_id: transfer_id.to_string(),
         }),
-        CANCEL_REQUEST_ID,
+        id,
     )])
 }
 
@@ -178,7 +182,8 @@ pub struct CancelGuard {
 
 impl CancelGuard {
     pub fn new(transfer_id: &str) -> Self {
-        let envelope = cancel_envelope(transfer_id);
+        // Drop and signal handlers have no reader left to drain an answer.
+        let envelope = cancel_with_id(transfer_id, vft_protocol::frame::REQ_ID_NO_RESPONSE);
         install_signal_handler(&envelope);
         Self {
             envelope,
@@ -390,6 +395,7 @@ mod tests {
         let body = r.take(body_len).unwrap();
         assert_eq!(frame_type, CMD_CANCEL_TRANSFER);
         assert_eq!(request_id, CANCEL_REQUEST_ID);
+        assert_ne!(request_id, vft_protocol::frame::REQ_ID_NO_RESPONSE);
         let cmd = vft_protocol::command::parse(frame_type, body).unwrap();
         match cmd {
             vft_protocol::command::Command::CancelTransfer(b) => {

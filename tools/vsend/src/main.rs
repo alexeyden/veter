@@ -26,14 +26,14 @@ use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{Context, Result, anyhow, bail};
 use clap::Parser;
 
-use vft_client::cancel::{cancel_and_drain, warn_if_undrained, CancelGuard, HostAborted};
+use vft_client::cancel::{CancelGuard, HostAborted, cancel_and_drain, warn_if_undrained};
 use vft_client::probe::{run_vft_probe, run_vge_probe};
 use vft_client::progress::{AsciiProgress, DelayedProgress, ProgressUI, VgeProgress};
 use vft_client::stream::{HostFrame, ResponseStream};
-use vft_client::tty::{drain_stale_stdin, winsize_cols, RawTty};
+use vft_client::tty::{RawTty, drain_stale_stdin, winsize_cols};
 
 use vft_protocol::codec::Reader;
 use vft_protocol::command::{BeginUploadBody, Command, EndUploadBody, UploadChunkBody};
@@ -93,8 +93,8 @@ fn main() -> Result<()> {
         bail!("vsend must run with stdin and stdout connected to a terminal");
     }
 
-    let mut local = File::open(&cli.local)
-        .with_context(|| format!("opening {}", cli.local.display()))?;
+    let mut local =
+        File::open(&cli.local).with_context(|| format!("opening {}", cli.local.display()))?;
     let total_bytes = local
         .metadata()
         .with_context(|| format!("stat {}", cli.local.display()))?
@@ -134,7 +134,7 @@ fn main() -> Result<()> {
     let mut next_req: u32 = 1;
 
     // BeginUpload
-    let begin = Command::BeginUpload(BeginUploadBody {
+    let mut begin = BeginUploadBody {
         transfer_id: transfer_id.clone(),
         host_path: host_path.clone(),
         basename: basename.clone(),
@@ -142,9 +142,7 @@ fn main() -> Result<()> {
         flags: if cli.overwrite { FLAG_OVERWRITE } else { 0 },
         mode: 0,
         mtime: 0,
-    });
-    let begin_rid = next_req;
-    next_req += 1;
+    };
 
     // Arm the cancel-on-exit net *before* the first blocking wait, not
     // after it. Any early exit (error return, panic, SIGTERM / SIGHUP)
@@ -159,26 +157,47 @@ fn main() -> Result<()> {
     // Disarmed once EndUpload is acknowledged.
     let mut cancel = CancelGuard::new(&transfer_id);
 
-    write_envelope(&build_envelope(&[(begin, begin_rid)]))?;
-    let resolved = match wait_for_vft_ok(&stream, begin_rid, PROMPT_SILENCE_BUDGET, |body| {
-        let mut r = Reader::new(body);
-        Ok(r.string()
-            .map_err(|_| anyhow!("BeginUpload Ok: missing resolved_path"))?
-            .to_owned())
-    }) {
-        Ok(resolved) => resolved,
-        Err(e) => {
-            // No progress bar is up yet, so this path only has to make
-            // sure the host stops writing before we hand the tty back —
-            // which it already has, if it is the one that ended it.
-            if !HostAborted::ended(&e, &transfer_id) {
-                warn_if_undrained(
-                    cancel_and_drain(&stream, &transfer_id, DRAIN_BUDGET),
-                    DRAIN_BUDGET,
-                );
+    let resolved = loop {
+        let begin_rid = next_req;
+        next_req += 1;
+        write_envelope(&build_envelope(&[(
+            Command::BeginUpload(begin.clone()),
+            begin_rid,
+        )]))?;
+        match wait_for_vft_ok(&stream, begin_rid, PROMPT_SILENCE_BUDGET, |body| {
+            let mut r = Reader::new(body);
+            Ok(r.string()
+                .map_err(|_| anyhow!("BeginUpload Ok: missing resolved_path"))?
+                .to_owned())
+        }) {
+            Ok(resolved) => break resolved,
+            Err(e) if let Some(code) = e.downcast_ref::<Rejected>().map(|r| r.0) => {
+                // A rejected BeginUpload created no transfer. Never cancel a
+                // different transfer whose id might already be in use.
+                if code == ERR_PATH_EXISTS
+                    && host_path.is_empty()
+                    && !cli.overwrite
+                    && begin_rid <= 3
+                {
+                    begin.basename = alternate_name(&cli.local, begin_rid);
+                    continue;
+                }
+                cancel.disarm();
+                return Err(e);
             }
-            cancel.disarm();
-            return Err(e);
+            Err(e) => {
+                // No progress bar is up yet, so this path only has to make
+                // sure the host stops writing before we hand the tty back —
+                // which it already has, if it is the one that ended it.
+                if !HostAborted::ended(&e, &transfer_id) {
+                    warn_if_undrained(
+                        cancel_and_drain(&stream, &transfer_id, DRAIN_BUDGET),
+                        DRAIN_BUDGET,
+                    );
+                }
+                cancel.disarm();
+                return Err(e);
+            }
         }
     };
 
@@ -469,11 +488,39 @@ fn drain_responses(stream: &ResponseStream) -> Result<()> {
     Ok(())
 }
 
+// Preserve the extension for the desktop viewer. Exclusive creation
+// on the host is authoritative, even if a generated name also exists.
+fn alternate_name(path: &std::path::Path, attempt: u32) -> String {
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("upload");
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| format!(".{s}"))
+        .unwrap_or_default();
+    format!(
+        "{}-{}-{attempt}{ext}",
+        &stem[..stem.floor_char_boundary(210usize.saturating_sub(ext.len()))],
+        std::process::id()
+    )
+}
+
+#[derive(Debug)]
+struct Rejected(u16, String);
+impl std::fmt::Display for Rejected {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "host returned VFT error 0x{:04X}: {}", self.0, self.1)
+    }
+}
+impl std::error::Error for Rejected {}
+
 fn decode_err(body: &[u8]) -> anyhow::Error {
     let mut r = Reader::new(body);
     let code = r.u16().unwrap_or(0);
     let msg = r.string().unwrap_or("").to_owned();
-    anyhow!("host returned VFT error 0x{code:04X}: {msg}")
+    Rejected(code, msg).into()
 }
 
 fn decode_aborted(body: &[u8]) -> anyhow::Error {
@@ -483,6 +530,13 @@ fn decode_aborted(body: &[u8]) -> anyhow::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn collision_preserves_extension() {
+        let p = std::path::Path::new("notes/foo.test.md");
+        assert!(alternate_name(p, 1).ends_with(".md"));
+        assert_ne!(alternate_name(p, 1), alternate_name(p, 2));
+    }
 
     #[test]
     fn finalize_budget_covers_a_multi_gigabyte_upload() {
