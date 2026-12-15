@@ -24,6 +24,7 @@ use super::state::{Element, ElementSet, SharedTables, UploadedImage, VgeState};
 /// Bumped on any breaking change to the binary layout below. Readers also accept version 5.
 ///
 /// History:
+/// - v7: typed app jump actions.
 /// - v6: element jump targets and their revision.
 /// - v5: per-element tracked `marker` (§9.4) — a marker anchor is live,
 ///   so the string has to survive an attach or the element stops
@@ -35,7 +36,7 @@ use super::state::{Element, ElementSet, SharedTables, UploadedImage, VgeState};
 /// - v2: include `top_of_live_screen` so element `anchor_line` values
 ///   stay aligned with the receiving engine's line tracker.
 /// - v1: initial layout.
-pub(crate) const SNAPSHOT_KIND_VERSION: u16 = 6;
+pub(crate) const SNAPSHOT_KIND_VERSION: u16 = 7;
 
 /// Error returned when a VGE binary snapshot cannot be decoded.
 #[derive(Debug, Clone)]

@@ -26,8 +26,8 @@ use anyhow::{Result, anyhow, bail};
 
 use vge_protocol::codec::Point;
 use vge_protocol::command::{
-    Command as VgeCommand, CreateElementBody, DrawCmd, OriginAnchor, Retention,
-    UpdateCommandsBody, UploadImageBody,
+    Command as VgeCommand, CreateElementBody, DrawCmd, OriginAnchor, Retention, UpdateCommandsBody,
+    UploadImageBody,
 };
 use vge_protocol::encode::build_envelope;
 use vge_protocol::frame::REQ_ID_NO_RESPONSE;
@@ -543,7 +543,12 @@ impl App {
                 && !self.needs_rebuild
                 && !self.dirty.page
             {
-                self.follow(event.action_id as usize);
+                if matches!(
+                    self.jump_action(event.action_id as usize),
+                    vge_protocol::jump::JumpAction::Client
+                ) {
+                    self.follow(event.action_id as usize);
+                }
             }
             return;
         }
@@ -967,6 +972,15 @@ impl App {
         }
     }
 
+    fn jump_action(&self, index: usize) -> vge_protocol::jump::JumpAction {
+        use vge_protocol::jump::JumpAction;
+        self.doc
+            .links
+            .get(index)
+            .and_then(|link| JumpAction::web(link.url.trim()))
+            .unwrap_or(JumpAction::Client)
+    }
+
     fn jump_targets(&self) -> vge_protocol::jump::JumpTargets {
         use vge_protocol::jump::{JumpTarget, JumpTargets};
         let view = self.view();
@@ -1006,7 +1020,11 @@ impl App {
             revision: self.jump_revision,
             targets: targets
                 .into_iter()
-                .map(|(action_id, regions)| JumpTarget { action_id, regions })
+                .map(|(action_id, regions)| JumpTarget {
+                    action_id,
+                    action: self.jump_action(action_id as usize),
+                    regions,
+                })
                 .collect(),
         }
     }
@@ -1241,8 +1259,7 @@ fn term_size() -> (u32, u32) {
 /// instead of ours — leaving the flag behind us and vmd itself still
 /// on legacy encodings. [`LEAVE_UI`] pops it before swapping back, and
 /// `the_ui_strings_bracket_the_keyboard_flag` pins both orderings.
-const ENTER_UI: &[u8] =
-    b"\x1b[?1049h\x1b[>1u\x1b[?25l\x1b[2J\x1b[H\x1b[?1002h\x1b[?1006h";
+const ENTER_UI: &[u8] = b"\x1b[?1049h\x1b[>1u\x1b[?25l\x1b[2J\x1b[H\x1b[?1002h\x1b[?1006h";
 
 /// Its inverse: keyboard flag popped, mouse off, cursor on, leave alt
 /// screen.

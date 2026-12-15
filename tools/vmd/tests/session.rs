@@ -447,13 +447,13 @@ fn the_keyboard_flag_is_pushed_on_our_screen_and_handed_back() {
 
 #[test]
 fn a_wrapped_link_invokes_its_action_over_the_pty() {
-    use vge_protocol::jump::JumpActivated;
+    use vge_protocol::jump::{JumpAction, JumpActivated};
 
     let source = write_doc("jump-source.md");
     let caption = "installation guide ".repeat(10);
     std::fs::write(
         &source,
-        format!("# Jump Source\n\n[{caption}](jump-destination.md)\n"),
+        format!("# Jump Source\n\n[{caption}](jump-destination.md)\n\n[Web](https://example.test/guide)\n"),
     )
     .unwrap();
     let destination = write_doc("jump-destination.md");
@@ -468,7 +468,12 @@ fn a_wrapped_link_invokes_its_action_over_the_pty() {
         .jumps
         .as_ref()
         .unwrap();
-    assert_eq!(jumps.targets.len(), 1);
+    assert_eq!(jumps.targets.len(), 2);
+    assert_eq!(jumps.targets[0].action, JumpAction::Client);
+    assert_eq!(
+        jumps.targets[1].action,
+        JumpAction::Web("https://example.test/guide".into())
+    );
     assert!(jumps.targets[0].regions.len() > 1);
 
     let activation = JumpActivated {

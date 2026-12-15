@@ -50,3 +50,5 @@ opener = "0.8"
 memchr = "2"
 serde = { version = "1", features = ["derive"] }
 toml = "0.8"
+url = "2"
+tempfile = "3"

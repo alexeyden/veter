@@ -2037,9 +2037,19 @@ u32     revision
 varu    target_count
 repeat target_count:
     u32   action_id
+    u8    action_kind
+    string destination      # only for kinds 1 and 2
     varu  region_count
     rect  regions[region_count]
 ```
+
+Kind 0 asks the client to handle the action. Kind 1 opens an HTTP or
+HTTPS URL (up to 8192 bytes) in the terminal user's browser. Kind 2 opens
+a PNG of an uploaded image in the same pane. Its destination is an image
+ID (1–64 bytes). The terminal never interprets a destination as a local
+file path. Only an explicit badge selection or an unmodified left click
+on a desktop target (kind 1 or 2) launches a viewer. The terminal consumes
+that click. Kind 0 keeps normal mouse handling.
 
 Each action ID is unique within the element and identifies an app action.
 Keep IDs stable for the same action across redraws. Use a fresh revision
@@ -2060,10 +2070,14 @@ or updating its text clears its targets. Clients can publish the new
 targets after the content update in the same envelope. A VSS snapshot
 preserves the declaration and its revision.
 
-When the user invokes a badge, the terminal sends an unsolicited
+When the user invokes a badge or clicks a desktop target, the terminal sends an unsolicited
 `JumpActivated` frame (type `0x06`, request ID `0`) in its own lowercase
 `vge` envelope on the declaring pane's input stream. For a portal, this
 travels through PRT `RawReply`, including each enclosing portal. The
 body is `string element_id, u32 revision, u32 action_id`. Clients should
-ignore events for superseded revisions and dispatch current events to the
-action identified by the element and action ID.
+ignore events for superseded revisions. Dispatch kind 0 to the client
+action. For kinds 1 and 2 the event lets the client mark a link visited.
+Do not open it again. The event does not confirm viewer startup.
+
+This format replaces the original untyped target encoding and requires
+matching clients and hosts. VSS snapshots with typed targets use version 7.

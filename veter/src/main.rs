@@ -4,6 +4,7 @@
 use veter::{clipboard, handoff, hints, prt, pty, renderer, search, ses, vft, vge, vss};
 
 mod config;
+mod jump_open;
 use config::{HostAction, SearchAction, SelectionAction};
 
 use std::collections::HashSet;
@@ -916,6 +917,7 @@ struct App {
     /// `ButtonMotion` mode should be forwarded and which button code
     /// to report on a motion event.
     mouse_buttons_held: u8,
+    jump_pressed: bool,
     /// Last coordinate pair reported as a motion event, used to dedup
     /// so the inner program receives at most one motion event per
     /// distinct position. Keyed on what was actually *sent*, which in
@@ -2592,6 +2594,7 @@ impl App {
             trace: FrameTrace::new(),
             last_click: None,
             mouse_buttons_held: 0,
+            jump_pressed: false,
             last_motion_report: None,
             search: None,
             app_jump_path: Vec::new(),
@@ -3615,36 +3618,82 @@ impl App {
         }
     }
 
-    fn activate_app_jump(&mut self, path: &[String], jump: &vge::pick::PaintedJump) {
+    fn click_app_jump(&mut self) -> bool {
+        let Some(pos) = self.cursor_pos else {
+            return false;
+        };
+        let path = match self.hit_test_target(pos) {
+            SelectionTarget::Host => Vec::new(),
+            SelectionTarget::Portal(path) => path,
+        };
+        let Some(tr) = &self.term_renderer else {
+            return false;
+        };
+        let Some(jump) = tr
+            .pick
+            .jumps
+            .iter()
+            .rev()
+            .find(|jump| {
+                tr.pick.path(jump.path_id) == path
+                    && jump
+                        .regions
+                        .iter()
+                        .any(|r| r.contains(pos.x as f32, pos.y as f32))
+            })
+            .cloned()
+        else {
+            return false;
+        };
+        self.activate_app_jump(&path, &jump, true)
+    }
+
+    fn activate_app_jump(
+        &mut self,
+        path: &[String],
+        jump: &vge::pick::PaintedJump,
+        pointer: bool,
+    ) -> bool {
         if self.focused_leaf_path() != path {
-            return;
+            return false;
         }
         let Some(state) = self.vge_state_for_path(path) else {
-            return;
+            return false;
         };
         let Some(element) = state.elements().get(&jump.event.element_id) else {
-            return;
+            return false;
         };
         if state.on_alt() != jump.on_alt
             || element.creation_seq != jump.creation_seq
             || !element.is_visible
-            || !element.jumps.as_ref().is_some_and(|jumps| {
-                jumps.revision == jump.event.revision
-                    && jumps
-                        .targets
-                        .iter()
-                        .any(|target| target.action_id == jump.event.action_id)
-            })
         {
-            return;
+            return false;
         }
+        let Some(target) = element
+            .jumps
+            .as_ref()
+            .filter(|j| j.revision == jump.event.revision)
+            .and_then(|j| {
+                j.targets
+                    .iter()
+                    .find(|target| target.action_id == jump.event.action_id)
+            })
+        else {
+            return false;
+        };
+        // Leave application-defined mouse gestures to the application.
+        if pointer && matches!(target.action, vge_protocol::jump::JumpAction::Client) {
+            return false;
+        }
+        jump_open::launch(state, &target.action);
+        // Notify the client even for desktop actions (e.g. visited colors).
         let mut bytes = jump.event.envelope();
         if !path.is_empty() {
             let Some(prt) = &mut self.prt else {
-                return;
+                return true;
             };
             if !prt.emit_input_for_path(path, &bytes) {
-                return;
+                return true;
             }
             prt.flush_pending_events();
             bytes = prt.take_responses();
@@ -3652,6 +3701,7 @@ impl App {
         if let Some(pty) = &mut self.pty {
             let _ = pty.write_all(&bytes);
         }
+        true
     }
 
     /// The VGE element table a portal path names, or the host's for an empty path.
@@ -5118,7 +5168,7 @@ impl App {
                     .find(|(key, _)| s.starts_with(*key))
             {
                 let jump = jump.clone();
-                self.activate_app_jump(&path, &jump);
+                self.activate_app_jump(&path, &jump, false);
                 self.search = None;
                 if let Some(window) = &self.window {
                     window.request_redraw();
@@ -6202,8 +6252,14 @@ impl ApplicationHandler for App {
                 let shift = self.modifiers.shift_key();
                 match (state, button) {
                     (ElementState::Pressed, MouseButton::Left) => {
-                        self.mouse_buttons_held |= 1;
                         self.pending_image_click = None;
+                        self.jump_pressed = self.modifiers.is_empty()
+                            && self.search.is_none()
+                            && self.click_app_jump();
+                        if self.jump_pressed {
+                            return;
+                        }
+                        self.mouse_buttons_held |= 1;
                         if !shift && self.try_forward_mouse_button(0, true) {
                             return;
                         }
@@ -6334,6 +6390,9 @@ impl ApplicationHandler for App {
                         }
                     }
                     (ElementState::Released, MouseButton::Left) => {
+                        if std::mem::take(&mut self.jump_pressed) {
+                            return;
+                        }
                         self.mouse_buttons_held &= !1;
                         let pending_image = self.pending_image_click.take();
                         if !shift && self.try_forward_mouse_button(0, false) {
