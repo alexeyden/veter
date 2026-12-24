@@ -285,14 +285,21 @@ impl Ctx<'_> {
     }
 
     fn blocks(&mut self, blocks: &[Block], x: f32, width: f32) {
-        for (i, block) in blocks.iter().enumerate() {
-            if i > 0 {
-                self.y += gap_before(block);
+        let mut previous: Option<&Block> = None;
+        for block in blocks {
+            if let Some(previous) = previous {
+                let gap = if self.depth > 0
+                    && matches!(previous, Block::Paragraph(_))
+                    && matches!(block, Block::List { .. })
+                {
+                    ITEM_GAP
+                } else {
+                    gap_after(previous) + gap_before(block)
+                };
+                self.y += gap;
             }
             self.block(block, x, width);
-            if i + 1 < blocks.len() {
-                self.y += gap_after(block);
-            }
+            previous = Some(block);
         }
     }
 
@@ -1155,7 +1162,8 @@ mod tests {
         assert_eq!(child.text, "Открытое пространство");
         assert_eq!(parent_marker_row.top, parent_row.top);
         assert_eq!(child_marker_row.top, child_row.top);
-        assert!(child_row.top > parent_row.top);
+        let gap = child_row.top - (parent_row.top + parent_row.height);
+        assert!((gap - ITEM_GAP).abs() < 1e-3, "{gap}");
         assert!(child_marker.x > parent_marker.x);
     }
 
