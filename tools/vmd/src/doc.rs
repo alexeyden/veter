@@ -474,10 +474,15 @@ impl Builder {
                 self.sink = Sink::Code;
             }
             Tag::HtmlBlock => self.sink = Sink::Discard,
-            Tag::List(start) => self.frames.push(Frame::List {
-                start,
-                items: Vec::new(),
-            }),
+            Tag::List(start) => {
+                // In a tight list, the parent item's text has no paragraph
+                // end event before a nested list starts.
+                self.flush_paragraph();
+                self.frames.push(Frame::List {
+                    start,
+                    items: Vec::new(),
+                });
+            }
             Tag::Item => self.frames.push(Frame::Item {
                 task: None,
                 blocks: Vec::new(),
@@ -986,13 +991,16 @@ mod tests {
         assert_eq!(items.len(), 2);
         assert_eq!(items[0].task, Some(false));
         assert_eq!(items[1].task, Some(true));
-        assert!(
-            items[1]
-                .blocks
-                .iter()
-                .any(|b| matches!(b, Block::List { .. })),
-            "nested list should live inside its parent item"
-        );
+        let [Block::Paragraph(parent), Block::List { items: nested, .. }] =
+            items[1].blocks.as_slice()
+        else {
+            panic!("{:?}", items[1].blocks);
+        };
+        assert_eq!(plain_text(parent), "done");
+        let [Block::Paragraph(child)] = nested[0].blocks.as_slice() else {
+            panic!("{:?}", nested[0].blocks);
+        };
+        assert_eq!(plain_text(child), "nested");
     }
 
     #[test]

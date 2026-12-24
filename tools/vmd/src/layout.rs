@@ -1139,6 +1139,27 @@ mod tests {
     }
 
     #[test]
+    fn a_tight_ordered_list_places_nested_bullets_below_the_parent() {
+        let l = lay("1. Окружение\n    - Открытое пространство\n", 40.0);
+        let rows: Vec<_> = l
+            .rows
+            .iter()
+            .filter_map(|row| row.runs().first().map(|run| (row, run)))
+            .collect();
+        let [(parent_marker_row, parent_marker), (parent_row, parent),
+            (child_marker_row, child_marker), (child_row, child)] = rows.as_slice()
+        else {
+            panic!("{:?}", l.rows);
+        };
+        assert_eq!(parent.text, "Окружение");
+        assert_eq!(child.text, "Открытое пространство");
+        assert_eq!(parent_marker_row.top, parent_row.top);
+        assert_eq!(child_marker_row.top, child_row.top);
+        assert!(child_row.top > parent_row.top);
+        assert!(child_marker.x > parent_marker.x);
+    }
+
+    #[test]
     fn a_code_block_is_bracketed_by_its_plate() {
         let l = lay("```rust\nfn main() {}\n```\n", 40.0);
         let plate: Vec<&Row> = l
